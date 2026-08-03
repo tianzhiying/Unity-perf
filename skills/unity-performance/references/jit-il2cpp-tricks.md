@@ -1,123 +1,128 @@
-# 编译器层技巧:JIT / IL2CPP 的行为与操纵(含 unsafe 最后手段)
+# Compiler-layer techniques: JIT / IL2CPP behavior and how to steer it (including unsafe as a last resort)
 
-目标:让编译器为热点生成最优机器码。每条技巧都注明适用运行时(.NET JIT / Unity IL2CPP / Unity Mono)。
+Goal: get the compiler to emit optimal machine code for your hotspots. Each technique notes which runtimes it applies to (.NET JIT / Unity IL2CPP / Unity Mono).
 
-## 一、内联(inlining)
+## 1. Inlining
 
-小函数调用的开销不在 call 本身,而在**阻断了跨函数优化**(寄存器分配/边界检查消除/常量传播都止步于函数边界)。
+The cost of calling a small function isn't the `call` itself — it's that the call **blocks cross-function optimization** (register allocation, bounds check elimination, and constant propagation all stop at the function boundary).
 
 ```csharp
 using System.Runtime.CompilerServices;
 
-[MethodImpl(MethodImplOptions.AggressiveInlining)]   // 提示而非命令;方法体过大/分支过多时 JIT 仍会拒绝(dotnet/runtime#41692)
+[MethodImpl(MethodImplOptions.AggressiveInlining)]   // a hint, not a command; the JIT still refuses when the body is too large or too branchy (dotnet/runtime#41692)
 public static float Sq(float x) => x * x;
 
-[MethodImpl(MethodImplOptions.NoInlining)]           // 反向:冷的大函数禁止内联,防止撑爆热函数代码体积
+[MethodImpl(MethodImplOptions.NoInlining)]           // the reverse: forbid inlining large cold functions so they don't bloat hot ones
 static void ThrowHelper() => throw new InvalidOperationException();
 ```
 
-- 适用:.NET ✅ / IL2CPP ✅(转成 C++ 内联提示,通常更激进)/ Mono ⚠️ 弱。
-- **抛异常路径外提**是标准姿势:热函数里 `if (bad) ThrowHelper();`——含 throw 的方法 JIT 几乎不内联(throw 展开的代码量大,拉高调用方体积),把它挪进独立冷函数,热函数就能内联了(BCL 全库的 ThrowHelper 模式)。
-- 验证:BenchmarkDotNet 的 DisassemblyDiagnoser 看 call 是否消失。
+- Applicability: .NET ✅ / IL2CPP ✅ (translated to a C++ inline hint, usually more aggressive) / Mono ⚠️ weak.
+- **Hoisting the throw path out is the standard move**: write `if (bad) ThrowHelper();` inside the hot function. The JIT almost never inlines a method containing a `throw` (the expanded code is large and inflates the caller), so moving it into a separate cold function lets the hot function inline again (this is the ThrowHelper pattern used throughout the BCL).
+- Verification: use BenchmarkDotNet's DisassemblyDiagnoser to see whether the `call` disappeared.
 
-## 二、去虚拟化(devirtualization)
+## 2. Devirtualization
 
-虚调用/接口调用无法内联且多一次间接跳转:
+Virtual and interface calls can't be inlined and add an indirect jump:
 
 ```csharp
-// 手段按强度排序:
-// 1. sealed:类默认写 sealed(JIT/IL2CPP 都能借此把虚调用变直接调用)
+// Techniques in order of strength:
+// 1. sealed: write classes sealed by default (both the JIT and IL2CPP can turn a virtual call into a direct one)
 public sealed class FastPath : IHandler { … }
 
-// 2. 泛型 + 约束替代接口参数 —— 值类型实参会生成专用代码,接口调用完全消失:
+// 2. Generics + a constraint instead of an interface parameter — a value-type argument
+//    generates specialized code and the interface call disappears entirely:
 static int Sum<T>(ReadOnlySpan<int> data, T op) where T : struct, IOp
-    => … op.Apply(…) …;   // T 是 struct 时:零虚调用、可内联、无装箱
-// 这是 BCL/高性能库的核心模式("策略 struct");.NET ✅ / IL2CPP ✅(AOT 特化)
+    => … op.Apply(…) …;   // when T is a struct: zero virtual calls, inlinable, no boxing
+// This is the core pattern of the BCL and high-performance libraries (the "strategy struct");
+// .NET ✅ / IL2CPP ✅ (AOT specialization)
 
-// 3. 热循环外做一次类型判定,循环内走具体类型分支(手动去虚):
+// 3. Do the type test once outside the hot loop and take a concrete-type branch inside it
+//    (manual devirtualization):
 if (handler is FastPath fp) { for (…) fp.Handle(x); }
 else                        { for (…) handler.Handle(x); }
 ```
 
-## 三、边界检查消除(bounds check elimination)
+## 3. Bounds check elimination
 
-托管数组每次索引都隐含 `if (i >= arr.Length) throw`。JIT 能在**可证明安全**的形态下消除它:
+Every index into a managed array implies `if (i >= arr.Length) throw`. The JIT can eliminate it in shapes it can **prove safe**:
 
 ```csharp
-// ✓ 能消除:0..Length 的正向 for,循环内不改 arr 引用
+// ✓ Eliminable: a forward for over 0..Length that doesn't reassign arr inside the loop
 for (int i = 0; i < arr.Length; i++) sum += arr[i];
 
-// ✗ 不能消除(每次访问都检查):
-for (int i = 0; i < count; i++) sum += arr[i];        // count 与 arr.Length 关系 JIT 不可证
-for (int i = arr.Length - 1; i >= 0; i--) …           // 反向(新 JIT 部分可以,别赌)
-sum += arr[i] + arr[i + 1];                            // 复合索引
+// ✗ Not eliminable (checked on every access):
+for (int i = 0; i < count; i++) sum += arr[i];        // the JIT can't prove the relation between count and arr.Length
+for (int i = arr.Length - 1; i >= 0; i--) …           // reverse (newer JITs handle some cases — don't bet on it)
+sum += arr[i] + arr[i + 1];                            // compound indexing
 
-// 修法:先切 Span 把范围固化,再按标准形态遍历
+// Fix: slice a Span first to fix the range, then iterate in the standard shape
 var s = arr.AsSpan(0, count);
 for (int i = 0; i < s.Length; i++) sum += s[i];
 ```
 
-- .NET JIT ✅ 识别这些模式;IL2CPP ⚠️ 有自己的检查生成,靠形态消除不可靠 → 用下面的显式裁剪。
+- The .NET JIT ✅ recognizes these shapes; IL2CPP ⚠️ generates its own checks, and relying on shape-based elimination is unreliable there → use the explicit stripping below.
 
-### IL2CPP 专属:Il2CppSetOption 显式裁剪(Unity 极致杀招)
+### IL2CPP only: explicit stripping with Il2CppSetOption (Unity's extreme move)
 
 ```csharp
-using Unity.IL2CPP.CompilerServices;   // 需要把 Il2CppSetOptionAttribute.cs 从 IL2CPP 安装目录拷入工程(官方文档做法)
+using Unity.IL2CPP.CompilerServices;   // requires copying Il2CppSetOptionAttribute.cs from the IL2CPP install directory into the project (the officially documented approach)
 
-[Il2CppSetOption(Option.NullChecks, false)]          // 裁掉自动空检查
-[Il2CppSetOption(Option.ArrayBoundsChecks, false)]   // 裁掉数组边界检查
+[Il2CppSetOption(Option.NullChecks, false)]          // strip automatic null checks
+[Il2CppSetOption(Option.ArrayBoundsChecks, false)]   // strip array bounds checks
 [Il2CppSetOption(Option.DivideByZeroChecks, false)]
 public static class HotMath
 {
-    // 只放"索引与空引用已在外部被证明安全"的热函数
+    // Only put hot functions here whose indices and references are already proven safe externally
 }
 ```
 
-**纪律**:只标注在窄范围热点(方法/类级,绝不全局);被裁剪的方法内所有索引/引用必须有外部保证,越界后果是内存踩踏而非异常。数值重活优先考虑 Burst(自带激进优化),Il2CppSetOption 用于 Burst 进不去的托管热路径。
+**Discipline**: apply it only to narrow hotspots (method or class level, never globally); every index and reference inside a stripped method must be guaranteed externally, because going out of bounds now corrupts memory instead of throwing. For numeric heavy lifting, prefer Burst (which brings its own aggressive optimization); Il2CppSetOption is for managed hot paths Burst can't reach.
 
-## 四、分支优化
+## 4. Branch optimization
 
 ```csharp
-// 1. 分支消除(branchless)——仅对"随机、不可预测"的热分支值得做:
-int max = a > b ? a : b;                       // JIT 通常已生成 cmov,先看汇编再动手
-uint mask = (uint)((x - threshold) >> 31);     // 手工位技巧:仅在证明 cmov 未生成时用
-// Math.Min/Max/Clamp 用 BCL 版本(已是最优实现+可向量化)
+// 1. Branchless — worth doing only for hot branches that are random and unpredictable:
+int max = a > b ? a : b;                       // the JIT usually already emits cmov; read the assembly before acting
+uint mask = (uint)((x - threshold) >> 31);     // manual bit tricks: only when you've proven cmov wasn't emitted
+// Use the BCL versions of Math.Min/Max/Clamp (already optimal and vectorizable)
 
-// 2. 让分支可预测(比消除更常用):对数据预排序/分桶,同类元素连续处理,
-//    分支预测器命中率→99%,常比 branchless 更快且可读。
+// 2. Make branches predictable (more often useful than eliminating them): pre-sort or bucket
+//    the data so similar elements are processed consecutively, pushing the branch predictor's
+//    hit rate toward 99% — often faster than branchless, and more readable.
 
-// 3. 冷热分离:异常/日志/罕见分支的“重代码”提取到 NoInlining 冷函数,
-//    热路径代码体积小 → icache 命中高 + 可内联。
+// 3. Hot/cold separation: extract the heavy code of exception, logging, and rare branches into
+//    NoInlining cold functions. Smaller hot-path code means better icache hit rates and easier inlining.
 ```
 
-## 五、函数指针与其他 C# 9+ 工具
+## 5. Function pointers and other C# 9+ tools
 
 ```csharp
-// delegate*:无对象头、无闭包、调用即 call —— 热回调表的终极形态
-unsafe delegate*<int, int, int> op = &Add;      // static 方法才能取
-int r = op(1, 2);                                // ≈直接调用;.NET ✅ / IL2CPP ✅(Unity 2021.2+,unmanaged 扩展调用约定支持有限)
+// delegate*: no object header, no closure, a call is just a call — the ultimate form for hot callback tables
+unsafe delegate*<int, int, int> op = &Add;      // only static methods can be taken
+int r = op(1, 2);                                // ≈ a direct call; .NET ✅ / IL2CPP ✅ (Unity 2021.2+, with limited support for unmanaged calling conventions)
 static int Add(int a, int b) => a + b;
 
-// [SkipLocalsInit]:跳过大 stackalloc 的清零(默认 initlocals 会 memset)
-// 仅 .NET 5+ 可用(System.Runtime.CompilerServices);Unity 托管代码无此特性,
-// Burst 代码里用等价的 Unity.Burst.CompilerServices.SkipLocalsInitAttribute
+// [SkipLocalsInit]: skips zeroing a large stackalloc (initlocals memsets it by default)
+// Available only on .NET 5+ (System.Runtime.CompilerServices); Unity managed code has no such attribute,
+// and inside Burst code you use the equivalent Unity.Burst.CompilerServices.SkipLocalsInitAttribute
 [SkipLocalsInit]
-static void Parse() { Span<byte> buf = stackalloc byte[4096]; /* 全量覆写前不读 */ }
+static void Parse() { Span<byte> buf = stackalloc byte[4096]; /* never read before being fully overwritten */ }
 
-// ref 返回/ref 局部变量:大 struct 免拷贝穿透访问
-ref var slot = ref grid[Index(x, y)];  slot.hp -= dmg;   // 无 24B+ 来回拷贝
-// readonly struct + in 参数:消除防御性拷贝(非 readonly struct 的 in 反而更慢,注意)
+// ref returns / ref locals: access large structs through without copying
+ref var slot = ref grid[Index(x, y)];  slot.hp -= dmg;   // no 24 B+ copy in and out
+// readonly struct + in parameters: eliminates defensive copies
+// (note that `in` on a non-readonly struct is actually slower)
 ```
 
-## 六、unsafe:最后手段(L5)
+## 6. unsafe: the last resort (L5)
 
-进入条件:L2-L4 做完仍差最后一截,且该函数有完备测试覆盖。
+Entry conditions: L2–L4 are done and you're still short of the last stretch, and the function has complete test coverage.
 
 ```csharp
-// 典型正当用途 1:重解释批量数据(网络包→struct 数组),零拷贝:
+// Legitimate use 1: reinterpreting bulk data (network packet → struct array), zero copy:
 ReadOnlySpan<Quote> quotes = MemoryMarshal.Cast<byte, Quote>(packetBytes);
 
-// 典型正当用途 2:绕过重复边界检查的指针扫描:
+// Legitimate use 2: a pointer scan that bypasses repeated bounds checks:
 unsafe {
     fixed (float* p = data) {
         float* end = p + data.Length;
@@ -125,14 +130,15 @@ unsafe {
     }
 }
 
-// 工具箱:Unsafe.As / Unsafe.Add / MemoryMarshal.GetReference / GetArrayDataReference
-// fixed buffer(struct 内嵌定长数组):public unsafe fixed byte Name[32]; —— 互操作/网络包布局
+// Toolbox: Unsafe.As / Unsafe.Add / MemoryMarshal.GetReference / GetArrayDataReference
+// Fixed buffers (a fixed-length array embedded in a struct): public unsafe fixed byte Name[32];
+// — for interop and network packet layout
 ```
 
-**纪律**:unsafe 代码必须——① 封装在最小函数内,对外暴露安全签名(收 Span 而不是指针);② 注释写清安全前提;③ 保留安全实现对照(单测里互相验证结果一致);④ 先确认 Span/MemoryMarshal 的安全 API 做不到,再上指针(90% 的场景安全 API 已同速)。
+**Discipline**: unsafe code must — (1) be wrapped in the smallest possible function that exposes a safe signature outward (taking a Span, not a pointer); (2) document its safety preconditions in a comment; (3) keep a safe reference implementation alongside it (with a unit test cross-checking that both produce the same result); (4) only be reached for after you've confirmed the safe Span/MemoryMarshal APIs can't do it (in 90% of cases the safe API is already the same speed).
 
-## 七、AOT 环境禁忌(IL2CPP / NativeAOT)
+## 7. AOT environment prohibitions (IL2CPP / NativeAOT)
 
-- ❌ `Reflection.Emit`、表达式树 `.Compile()`、运行时泛型实例化新组合 → 直接崩或落回解释器。替代:**Source Generator**(编译期生成,序列化/映射器的现代标准解法)。
-- 反射本身能用但慢且阻碍裁剪:热路径的反射访问改 Source Generator 或启动期缓存 `delegate*`/Delegate。
-- 泛型 + 值类型在 AOT 下按组合膨胀代码体积:极热的用,普遍撒会拖慢编译与包体。
+- ❌ `Reflection.Emit`, expression tree `.Compile()`, and new generic instantiations created at runtime → an outright crash or a fall back to the interpreter. The alternative: a **source generator** (compile-time generation, the modern standard answer for serializers and mappers).
+- Reflection itself works but is slow and obstructs stripping: replace hot-path reflective access with a source generator, or cache a `delegate*` / Delegate at startup.
+- Generics plus value types expand code size combinatorially under AOT: use them for the extremely hot paths, but sprinkling them everywhere slows compilation and grows the build.

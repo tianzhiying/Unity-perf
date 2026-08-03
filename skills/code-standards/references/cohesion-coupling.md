@@ -1,63 +1,63 @@
-# 高内聚低耦合:可执行判据与重构手法
+# High cohesion, low coupling: actionable criteria and refactoring moves
 
-"高内聚低耦合"人人会说,本文只讲**怎么判、怎么修**。核心视角:内聚看"变化原因",耦合看"改动波及面"——一次需求改动要碰的文件数,就是耦合度的直接测量。
+Everyone can say "high cohesion, low coupling." This file covers only **how to judge it and how to fix it**. The core lens: cohesion looks at *reasons to change*, coupling looks at *blast radius* — the number of files one requirement change forces you to touch is a direct measurement of coupling.
 
-## §1 内聚判据(什么该放一起)
+## §1 Cohesion criteria (what belongs together)
 
-**判据:一起变的放一起,不一起变的分开。** 类/模块的单一职责 = 只有一类需求会迫使它改动。
+**The test: what changes together lives together; what doesn't, doesn't.** A class or module's single responsibility means exactly one class of requirement can force it to change.
 
-| 症状 | 判 | 修法 |
+| Symptom | Ruling | Fix |
 |------|-----|------|
-| 类名说不清职责,或名字带 `Manager/Util/Common/Misc` 且啥都有 | 职责未划分 | 按"谁的需求会改这段代码"分组,每组提取成独立类型 |
-| 一个类里几组方法各自只用几组字段,交叉为零 | 假内聚(多个类挤一间房) | 按字段-方法使用矩阵拆:每个连通分量一个类 |
-| 改一个功能要在同一个类的多处上下翻(字段、init、update、清理) | 用"生命周期阶段"组织而非"功能"组织 | 按功能垂直切分:每个功能自带 init/update/清理(组件化、System 化) |
-| 函数超长且分段注释 `// step1 // step2` | 函数级低内聚 | 每个 step 提取为私有函数,原函数变目录 |
-| 参数总是三五个一起出现(`x,y,z`、`userId,roleId,serverId`) | 数据泥团 | 打包成结构/record,并把只操作这包数据的函数吸进去 |
-| 工具类不断膨胀 | 沉淀站变垃圾站 | 工具函数一旦与某领域类型绑定,搬去该类型所在模块 |
+| The class name can't express its responsibility, or it's named `Manager/Util/Common/Misc` and contains everything | Responsibilities never divided | Group by "whose requirement would change this code," and extract each group into its own type |
+| Several groups of methods in one class each use only their own group of fields, with zero overlap | False cohesion (several classes sharing one room) | Split by the field–method usage matrix: one class per connected component |
+| Changing one feature means scrolling up and down through several places in the same class (fields, init, update, cleanup) | Organized by "lifecycle phase" rather than by feature | Slice vertically by feature: each feature carries its own init/update/cleanup (componentization, System-ization) |
+| An over-long function with section comments `// step1 // step2` | Function-level low cohesion | Extract each step into a private function; the original becomes a table of contents |
+| The same three-to-five parameters always appear together (`x,y,z`, `userId,roleId,serverId`) | Data clump | Package them into a struct/record, and pull the functions that only operate on that clump into it |
+| A utility class that keeps growing | The sediment tank became a landfill | Once a utility function is bound to a domain type, move it into that type's module |
 
-**度量参考**(趋势比绝对值有用):类的公开方法两两共享字段比例低 → 该拆;一次 PR 平均触碰文件数持续上涨 → 边界在腐化。
+**Metrics for reference** (trends matter more than absolute values): a low proportion of pairwise field sharing among a class's public methods → split it; a steadily rising average number of files touched per PR → the boundaries are rotting.
 
-## §2 耦合判据(什么必须分开)
+## §2 Coupling criteria (what must stay apart)
 
-**判据:依赖必须单向、指向更稳定的一方;改 A 不该重编/重测 B,除非 B 真的依赖 A 的语义。**
+**The test: dependencies must be one-directional and point toward the more stable side; changing A should not force B to recompile or retest unless B genuinely depends on A's semantics.**
 
-分层铁序(客户端与服务器同构):
+The layering order is inviolable (and is the same on client and server):
 
 ```
-表现/接口层(UI、Handler)→ 业务层(玩法、Service)→ 领域数据层(模型、协议)→ 基础设施(网络、存储、日志)
+Presentation / interface layer (UI, handlers) → business layer (gameplay, services) → domain data layer (models, protocols) → infrastructure (network, storage, logging)
 ```
 
-1. **[铁律] 禁反向依赖**:数据层 import UI、协议层调业务、基础设施认识具体玩法——一律打回。下层要"通知"上层,用事件/回调/接口(接口定义放下层,实现放上层,即依赖倒置)。
-2. **[铁律] 禁循环依赖**:模块 A↔B 互相引用 = 它们其实是一个模块,要么合并要么抽出第三方 C(共同依赖的抽象/数据)让 A、B 都依赖 C。Go 编译器直接拒绝包循环——其他语言也按这个标准执法(C# 程序集拆分、C++ 靠前置声明只是掩盖,要真拆)。
-3. **[铁律] 依赖具体类型的面要窄**:跨模块边界只暴露接口/纯数据,不暴露实现类;函数参数要"最小能力集"(要遍历就收 `IEnumerable`/`span`/切片,别收整个 `List`+`Manager`)。
-4. **[默认] 认识链 ≤1**:`a.GetB().GetC().DoThing()` 打回(得墨忒耳法则)——要么 A 直接提供 `DoThing` 语义,要么调用方直接持有 C。纯数据结构(DTO/配置树)例外。
-5. **[默认] 构造时注入依赖**,禁在方法体里随手 `XxxManager.Instance` 抓全局——全局抓取让依赖不可见、不可测、不可替换。依赖多于 4 个是"这个类职责过多"的报警,不是"参数打包"的理由。
-6. **[默认] 时序耦合显式化**:必须按顺序调用的 API(`Init` 后才能 `Use`)尽量用类型消灭(构造完成即可用;Builder 产出不可变对象);消灭不了就在入口断言状态并报清晰错误。
+1. **[HARD RULE] No reverse dependencies**: the data layer importing UI, the protocol layer calling business logic, infrastructure knowing about a specific game mode — all rejected. When a lower layer needs to *notify* an upper layer, use events, callbacks, or interfaces (interface defined in the lower layer, implemented in the upper — dependency inversion).
+2. **[HARD RULE] No circular dependencies**: modules A↔B referencing each other means they are actually one module — either merge them, or extract a third module C (the shared abstraction or data) that both A and B depend on. The Go compiler rejects package cycles outright; enforce the same standard in every other language (splitting C# assemblies; C++ forward declarations merely conceal the cycle — do the real split).
+3. **[HARD RULE] Keep the surface that depends on concrete types narrow**: across a module boundary expose only interfaces or plain data, never implementation classes; function parameters take the *minimum capability set* (if you're going to iterate, take `IEnumerable` / `span` / a slice — not an entire `List` plus a `Manager`).
+4. **[DEFAULT] Knowledge chain ≤ 1**: `a.GetB().GetC().DoThing()` is rejected (Law of Demeter) — either A offers `DoThing` semantics directly, or the caller holds C directly. Plain data structures (DTOs, config trees) are exempt.
+5. **[DEFAULT] Inject dependencies at construction time**; grabbing `XxxManager.Instance` inside a method body is banned — global grabs make dependencies invisible, untestable, and unswappable. More than four dependencies is an alarm that the class does too much, not a justification for bundling parameters.
+6. **[DEFAULT] Make temporal coupling explicit**: APIs that must be called in order (`Init` before `Use`) should be eliminated by the type system where possible (construction completes means it's usable; a Builder produces an immutable object). Where it can't be eliminated, assert the state at the entry point and report a clear error.
 
-## §3 模块间通信选型
+## §3 Choosing inter-module communication
 
-| 关系 | 手段 | 判据 |
+| Relationship | Mechanism | Criterion |
 |------|------|------|
-| 上层用下层 | 直接调用 | 天然合法,依赖方向正确 |
-| 下层通知上层 | 事件/回调/观察者 | 下层零认识上层;C# 热路径用零分配事件总线(见 csharp-zero-gc patterns §3) |
-| 平级模块协作 | 消息/中介者,或上提到共同上层编排 | 平级禁互相持有引用;两个玩法系统互调 = 该有个更上层的编排者 |
-| 跨端(客户端↔服务器) | 协议层纯数据(proto/结构体),双方只依赖协议包 | 协议包禁含业务逻辑;字段语义变更走版本化,不复用旧字段 |
-| 模块与配置 | 数据驱动:模块读表,表不认识模块 | 新增一种配置项不该改核心代码(开闭在数据侧最便宜) |
+| Upper uses lower | Direct call | Naturally legal; dependency direction is correct |
+| Lower notifies upper | Event / callback / observer | The lower layer knows nothing of the upper; on C# hot paths use an allocation-free event bus (see csharp-zero-gc patterns §3) |
+| Peer modules collaborating | Messages / mediator, or lift it to a shared orchestrator above | Peers may not hold references to each other; two gameplay systems calling each other means an orchestrator above them is missing |
+| Cross-tier (client ↔ server) | Protocol layer of pure data (proto / structs); both sides depend only on the protocol package | The protocol package may not contain business logic; field semantic changes go through versioning, never by reusing an old field |
+| Module and configuration | Data-driven: the module reads the table, the table knows nothing of the module | Adding a new kind of config entry should not require changing core code (open-closed is cheapest on the data side) |
 
-事件的纪律:**事件是"发生了什么"(过去时,`UnitDied`),不是"请做什么"**。用事件发指令(`PlayEffectRequest` 满天飞)会把控制流打散成不可追踪的意大利面——指令用直接调用,谁负责谁调用。
+Event discipline: **an event is "what happened" (past tense, `UnitDied`), not "please do this."** Using events to issue commands (`PlayEffectRequest` flying everywhere) shatters control flow into untraceable spaghetti — commands use direct calls, and whoever is responsible makes the call.
 
-## §4 重构手法(从耦合现场撤出的固定动作)
+## §4 Refactoring moves (the standard maneuvers for retreating from a coupling site)
 
-1. **提取接口下沉**:上层被下层引用时,把上层被用到的那几个方法抽成接口放到下层(或独立抽象包),上层实现之。
-2. **抽公共依赖**:A↔B 循环时,找出双方共同关心的数据/抽象抽成 C;剩余的单向依赖保留。
-3. **参数化替换全局**:`Instance` 调用点改为构造注入;一次改不完就先在组合根(入口)统一装配,存量逐步替换。
-4. **组件化拆神类**:神类(God Class)按 §1 使用矩阵拆成组件,原类退化为组合壳并逐步瘦身;禁"再加一个 partial"续命。
-5. **防腐层隔离第三方**:SDK/引擎/ORM 的类型不许渗透进业务签名;包一层自己的窄接口,替换供应商时只改一层。(Unity:`MonoBehaviour` 只做壳,逻辑放纯 C# 类,既隔离引擎又可单测——与 0GC/性能测试体系直接受益。)
+1. **Extract an interface downward**: when an upper layer is referenced by a lower one, extract the handful of upper-layer methods actually used into an interface placed in the lower layer (or a separate abstraction package), and have the upper layer implement it.
+2. **Extract the shared dependency**: for an A↔B cycle, find the data or abstraction both care about and extract it into C; keep whatever one-directional dependency remains.
+3. **Parameterize away globals**: convert `Instance` call sites to constructor injection. When it can't all be done at once, first assemble everything uniformly at the composition root (the entry point), then replace the existing sites incrementally.
+4. **Componentize the god class**: split a God Class into components using the §1 usage matrix; the original class degrades into a composition shell and slims down over time. Keeping it alive by "adding one more partial" is banned.
+5. **Isolate third parties behind an anti-corruption layer**: SDK, engine, and ORM types may not seep into business signatures; wrap them in your own narrow interface so that swapping vendors changes only that layer. (Unity: `MonoBehaviour` is only a shell, with logic in plain C# classes — this both isolates the engine and makes unit testing possible, which directly benefits the zero-GC and performance testing systems.)
 
-## §5 评审快查清单
+## §5 Review quick checklist
 
-- 这个 PR 改一个需求,为什么动了 N 个模块?边界是不是画错了?
-- 新增 import/using/include 里,有没有反向或跨层依赖?
-- 新公开的类型/方法,哪些其实可以 internal/包内私有?(公开面只增不减是腐化起点)
-- 事件里发的是"事实"还是"指令"?
-- 有没有新的 `Instance`/全局可变状态?
+- This PR implements one requirement — why did it touch N modules? Is the boundary drawn wrong?
+- Among the new imports/usings/includes, are any of them reverse or cross-layer dependencies?
+- Of the newly public types and methods, which could actually be internal or package-private? (A public surface that only ever grows is where rot begins.)
+- Is the event publishing a *fact* or a *command*?
+- Are there any new `Instance` calls or new globally mutable state?

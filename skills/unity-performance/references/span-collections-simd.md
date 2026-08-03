@@ -1,103 +1,112 @@
-# Span 体系、集合内部机制、SIMD 与并发
+# The Span family, collection internals, SIMD, and concurrency
 
-## 一、Span 体系:零拷贝的统一语言
+## 1. The Span family: one language for zero copying
 
 ```csharp
-// 核心心法:所有"一段连续内存"的 API 都收 ReadOnlySpan<T>/写 Span<T>,
-// 调用方爱传数组/切片/栈内存/池内存都行,全程零拷贝零分配。
+// The core idea: every API dealing with "a contiguous run of memory" takes ReadOnlySpan<T>
+// or writes Span<T>. Callers can pass an array, a slice, stack memory, or pooled memory —
+// zero copying and zero allocation throughout.
 
-// 解析(替代 Substring/Split 全家):
+// Parsing (replaces the whole Substring/Split family):
 ReadOnlySpan<char> line = raw;
 int comma = line.IndexOf(',');
-int id = int.Parse(line[..comma]);                    // 直接在切片上 Parse,无子串分配
+int id = int.Parse(line[..comma]);                    // Parse directly on the slice — no substring allocation
 
-// 格式化(替代 ToString+拼接):
+// Formatting (replaces ToString + concatenation):
 Span<char> buf = stackalloc char[32];
-value.TryFormat(buf, out int written);                 // 数字→字符零分配
+value.TryFormat(buf, out int written);                 // number → characters, zero allocation
 
-// string.Create:一次分配、原地写入的字符串构造
-string s = string.Create(len, state, (span, st) => { /* 直接填 span */ });
+// string.Create: string construction with one allocation, written in place
+string s = string.Create(len, state, (span, st) => { /* fill span directly */ });
 
-// 集合互通:
-Span<int> sl = CollectionsMarshal.AsSpan(list);        // List<T> 的底层数组(.NET 5+;期间不得增删)
-ref var v = ref CollectionsMarshal.GetValueRefOrNullRef(dict, key);   // 字典免二次查找改值(.NET 6+)
+// Interop with collections:
+Span<int> sl = CollectionsMarshal.AsSpan(list);        // the List<T>'s backing array (.NET 5+; no add/remove meanwhile)
+ref var v = ref CollectionsMarshal.GetValueRefOrNullRef(dict, key);   // update a dictionary value without a second lookup (.NET 6+)
 ```
 
-限制与规避:`Span<T>` 是 ref struct——不能进字段/async/lambda 捕获;需要"存起来"的场景用 `Memory<T>`(可存字段,用时 `.Span` 取)。Unity:Span 全可用(2021.2+),CollectionsMarshal 需 .NET 版本对齐,不可用时退 List→数组。
+Limits and workarounds: `Span<T>` is a ref struct — it can't go in a field, into an async method, or into a lambda capture. When you need to "store it," use `Memory<T>` (which can be a field; take `.Span` when using it). In Unity, Span is fully available (2021.2+); CollectionsMarshal requires a matching .NET version, and where it isn't available, fall back from List to an array.
 
-## 二、集合内部机制与选型
+## 2. Collection internals and selection
 
-| 事实 | 优化动作 |
+| Fact | Optimization |
 |------|---------|
-| List/Dictionary/StringBuilder 扩容 = 新数组 + 全量拷贝(翻倍) | **凡是能预估容量的,构造时给 capacity**——最便宜的优化,一行改动 |
-| Dictionary 查找 = 哈希 + 桶链扫描;字符串键每次算哈希 | 热路径字典键优先 int/enum;字符串键考虑预哈希或换 ID |
-| `dict[key]` 不存在抛异常 | `TryGetValue` 一次查找;"查-改"用 GetValueRefOrNullRef 免两次 |
-| HashSet.Contains O(1) vs List.Contains O(n) | n>~16 的成员测试换 HashSet;但 n 很小(≤8)时 List 线性扫更快(缓存友好+无哈希) |
-| struct 枚举器:List/Dictionary/HashSet 的 foreach 无分配;**接口引用后装箱** | 热路径不要把集合升型成 IEnumerable<T> 再遍历 |
-| 只读热查找表(.NET 8+) | `FrozenDictionary/FrozenSet`:构建慢、查找比 Dictionary 快(专为读优化);启动构建一次 |
-| 队列高吞吐场景 | 环形缓冲(数组+头尾指针)替代 Queue<T>;多生产者用 Channel<T> |
-| 排序 | `Span.Sort`/Array.Sort 原地排;避免 OrderBy(分配整套 LINQ 管道);Top-K 用堆而不是全排 |
+| List/Dictionary/StringBuilder growth = a new array + a full copy (doubling) | **Whenever capacity is predictable, pass it to the constructor** — the cheapest optimization there is, one line |
+| A Dictionary lookup = hash + bucket chain scan; string keys hash on every lookup | Prefer int/enum keys for hot-path dictionaries; for string keys consider pre-hashing or switching to IDs |
+| `dict[key]` throws when the key is absent | `TryGetValue` does one lookup; for "look up then modify," GetValueRefOrNullRef avoids the second |
+| HashSet.Contains O(1) vs List.Contains O(n) | Switch membership tests to HashSet above n ≈ 16; but at very small n (≤8), a List linear scan is faster (cache-friendly, no hashing) |
+| Struct enumerators: `foreach` over List/Dictionary/HashSet allocates nothing; **boxes once upcast to an interface reference** | Don't widen a collection to `IEnumerable<T>` before iterating on a hot path |
+| Read-only hot lookup tables (.NET 8+) | `FrozenDictionary` / `FrozenSet`: slow to build, faster to look up than Dictionary (optimized purely for reads); build once at startup |
+| High-throughput queues | A ring buffer (array + head/tail pointers) instead of `Queue<T>`; for multiple producers use `Channel<T>` |
+| Sorting | `Span.Sort` / `Array.Sort` sort in place; avoid OrderBy (it allocates a whole LINQ pipeline); use a heap for top-K rather than a full sort |
 
-## 三、SIMD 向量化(L4)
+## 3. SIMD vectorization (L4)
 
-一条指令算 4/8/16 个数。**前置条件:数据已 SoA 连续排列**(见 memory-gc-internals.md),否则 gather 开销吃掉全部收益。
+One instruction computes 4/8/16 values. **Prerequisite: the data is already laid out contiguously as SoA** (see memory-gc-internals.md), otherwise gather overhead eats the entire gain.
 
-### 路线 A:可移植 SIMD(.NET 服务端/工具首选)
+### Route A: portable SIMD (first choice for .NET servers and tooling)
 
 ```csharp
 using System.Numerics;
 
-// Vector<T>:宽度随硬件(AVX2=8×float,NEON=4×float),一套代码全平台
+// Vector<T>: width follows the hardware (AVX2 = 8×float, NEON = 4×float) — one codebase, every platform
 public static float SumSimd(ReadOnlySpan<float> data)
 {
     var acc = Vector<float>.Zero;
     int i = 0, w = Vector<float>.Count;
     for (; i <= data.Length - w; i += w)
         acc += new Vector<float>(data.Slice(i, w));
-    float sum = Vector.Dot(acc, Vector<float>.One);    // 水平求和
-    for (; i < data.Length; i++) sum += data[i];        // 标量尾巴
+    float sum = Vector.Dot(acc, Vector<float>.One);    // horizontal sum
+    for (; i < data.Length; i++) sum += data[i];        // scalar tail
     return sum;
 }
-// .NET 7+ 更细控制:Vector128/256/512<T> 跨平台 API(Shuffle/Blend 等都有可移植版)
+// .NET 7+ gives finer control: the cross-platform Vector128/256/512<T> APIs
+// (Shuffle, Blend, and friends all have portable versions)
 ```
 
-先查 BCL:`Span.IndexOf/SequenceEqual/Fill`、`TensorPrimitives`(.NET 8+,点积/距离/激活函数全向量化)——BCL 已向量化的别手写。
+Check the BCL first: `Span.IndexOf` / `SequenceEqual` / `Fill`, and `TensorPrimitives` (.NET 8+, with dot products, distances, and activation functions all vectorized) — don't hand-write what the BCL already vectorized.
 
-### 路线 B:硬件 intrinsics(x86 Sse/Avx、Arm AdvSimd)
+### Route B: hardware intrinsics (x86 Sse/Avx, Arm AdvSimd)
 
-极限场景(特定 shuffle/饱和运算)才用;每架构写一份 + 标量兜底,维护成本高。`Vector128.IsHardwareAccelerated` 分发。**IL2CPP/Mono 不可用。**
+Only for extreme cases (specific shuffles, saturating arithmetic); you write one version per architecture plus a scalar fallback, which is expensive to maintain. Dispatch on `Vector128.IsHardwareAccelerated`. **Not available under IL2CPP/Mono.**
 
-### 路线 C:Unity → Burst(唯一正解)
+### Route C: Unity → Burst (the only right answer)
 
-Unity 托管代码里手写 Vector<T> 基本不会向量化。数值重活进 `[BurstCompile]` Job + `Unity.Mathematics`(float4/math.xxx),Burst 自动向量化 + 各平台 SIMD(含 NEON)。写法要点:内层循环无分支或用 `math.select`、数据 NativeArray 连续、循环次数独立可并行 → 看 Burst Inspector 确认出了向量指令。
+Hand-written `Vector<T>` in Unity managed code essentially never vectorizes. Move numeric heavy lifting into a `[BurstCompile]` Job with `Unity.Mathematics` (float4 / math.xxx), and Burst vectorizes automatically with per-platform SIMD (including NEON). Writing tips: keep the inner loop branch-free or use `math.select`, keep data contiguous in a NativeArray, and keep iterations independent so they can be parallelized — then check the Burst Inspector to confirm vector instructions were emitted.
 
-## 四、并发与异步的性能面
+## 4. The performance side of concurrency and async
 
 ```csharp
-// 无锁计数/累加:
-Interlocked.Increment(ref count);                      // 比 lock 快,但高竞争下缓存行乒乓仍贵
-// → 更优:每线程本地累加,最后合并(彻底消除共享写;假共享见 memory-gc-internals.md)
+// Lock-free counting / accumulation:
+Interlocked.Increment(ref count);                      // faster than lock, but cache-line ping-pong is still costly under contention
+// → Better: accumulate per thread locally and merge at the end
+//   (eliminates the shared write entirely; for false sharing see memory-gc-internals.md)
 
-// 细粒度自旋场景:lock(Monitor) 已很优(自旋+升级);SpinLock 仅限极短临界区且测过确实赢
-// 读多写少:ReaderWriterLockSlim 常输给 lock —— 先测;不可变快照(volatile 引用整体替换)常是更快解
+// Fine-grained spinning: lock (Monitor) is already good (it spins then escalates);
+// use SpinLock only for extremely short critical sections and only when measurement proves it wins.
+// Read-heavy: ReaderWriterLockSlim often loses to lock — measure first;
+// an immutable snapshot (replacing a volatile reference wholesale) is frequently the faster answer.
 
-// 并行循环的正确姿势:
-Parallel.For(0, n, () => 0L,                            // 线程本地状态
+// The correct form of a parallel loop:
+Parallel.For(0, n, () => 0L,                            // thread-local state
     (i, _, local) => local + Work(i),
-    local => Interlocked.Add(ref total, local));        // 只在收尾同步一次
-// 任务粒度:单元 <1μs 就要手动分块(Partitioner.Create),否则调度开销占主导
+    local => Interlocked.Add(ref total, local));        // synchronize once, at the end
+// Task granularity: if a unit takes <1 μs, chunk manually (Partitioner.Create),
+// otherwise scheduling overhead dominates.
 
-// 异步热路径:
-// ValueTask:高频且大概率同步完成的接口用 ValueTask<T> 免 Task 分配(只许 await 一次)
-// 极限:IValueTaskSource 池化(参考 Kestrel);Unity 场景直接用 UniTask/Awaitable(已做完这层)
-// async 方法里的 Span → 编译不过:同步核心提成非 async 方法收 Span,async 壳只做 IO
+// Async on hot paths:
+// ValueTask: use ValueTask<T> for high-frequency interfaces that usually complete synchronously,
+//            avoiding the Task allocation (await it exactly once).
+// The limit: pooling with IValueTaskSource (see Kestrel); in Unity just use UniTask/Awaitable
+//            (they've already done this layer).
+// A Span inside an async method won't compile: hoist the synchronous core into a non-async
+// method that takes the Span, and leave only IO in the async shell.
 ```
 
-线程数纪律:CPU 密集并行度 = 物理核数(超了纯换上下文);Unity 主循环外的并行用 Job System 而不是自开线程(与引擎工作线程打架)。
+Thread-count discipline: parallelism for CPU-bound work equals the physical core count (beyond that you're only buying context switches); outside Unity's main loop, use the Job System rather than starting your own threads (which fight the engine's worker threads).
 
-## 五、字符串与解析极致(高频 IO/协议场景)
+## 5. Extreme string handling and parsing (high-frequency IO / protocol scenarios)
 
-- 全链路 `ReadOnlySpan<char>`/`Utf8Parser`(字节直解,免 Encoding 往返);.NET 8+ 可用 `ISpanParsable<T>`。
-- 输出侧:`IBufferWriter<byte>` + `Utf8Formatter` 直写缓冲;插值字符串在 .NET 6+ 有 handler 优化,但热路径仍首选 TryFormat 进池化 buffer。
-- 比较一律 `StringComparison.Ordinal`(默认文化敏感比较慢一个量级);`OrdinalIgnoreCase` 优于 ToLower 后比较(后者分配)。
-- 海量小字符串场景考虑驻留表/`string` 换 `int` ID 化(哈希一次,处处比 int)。
+- Use `ReadOnlySpan<char>` / `Utf8Parser` end to end (parsing bytes directly, avoiding an Encoding round trip); on .NET 8+ you can use `ISpanParsable<T>`.
+- On the output side: write directly into a buffer with `IBufferWriter<byte>` + `Utf8Formatter`. Interpolated strings have a handler optimization in .NET 6+, but hot paths should still prefer TryFormat into a pooled buffer.
+- Always compare with `StringComparison.Ordinal` (the default culture-sensitive comparison is an order of magnitude slower); `OrdinalIgnoreCase` beats lowercasing then comparing (which allocates).
+- For masses of small strings, consider an interning table or converting `string` to an `int` ID (hash once, compare ints everywhere).

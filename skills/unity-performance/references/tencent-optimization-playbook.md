@@ -1,92 +1,96 @@
-# 腾讯系实战优化手册(UPA / WeTest / Bugly 官方实践集成)
+# Tencent field optimization handbook (integrating UPA / WeTest / Bugly official practice)
 
-本文收录腾讯 WeTest(UPA 深度性能分析)与 Bugly 官方发表的**具体优化判据、方法与案例**,与本技能其他参考的关系:这里是"腾讯系口径的实战判据库",判定出问题后,修法细节回流到对应参考文件。来源:UPA 深度性能报告官方解读、2018 Unite《使用 UPA 工具优化项目》演讲实录、Bugly 专业版官方文档。年代久的条目已标注"现代对应做法"。
+This file collects the **specific optimization criteria, methods, and cases** published officially by Tencent WeTest (UPA deep performance analysis) and Bugly. Its relationship to the other references in this skill: this is the "field criteria library in Tencent's terms" — once it identifies a problem, the details of the fix flow back to the corresponding reference file. Sources: the official interpretation guide for UPA deep performance reports, the 2018 Unite talk "Optimizing Projects with the UPA Tool," and the Bugly Professional documentation. Older entries are annotated with their modern equivalents.
 
-## §1 内存:UPA 三分法解读与优化清单
+## §1 Memory: reading UPA's three-way split, with an optimization checklist
 
-UPA 把内存拆成三块看,每块的判据和动作不同:
+UPA breaks memory into three parts, each with its own criteria and actions:
 
-### 1.1 Mono Reserved(脚本内存)——"只升不降,严格控峰值"
-- **官方判据**:Mono 内存池只升不降(Boehm 特性,扩容不归还),所以**峰值就是终身占用**——报告里绿线(Reserved)每上一个台阶都是永久的。红线密集的帧 = 内存池频繁扩展,通常是集中分配期。
-- **碎片化机理**:Mono 是无压缩内存池,大量小碎片分配会导致碎片化——池子看着大(Unused 高)却装不下新的大对象,继续扩容。
-- **官方分配策略**:**"先分配大内存,再分配小内存"**——加载期先把大块(池、大数组、常驻缓存)一次性分配到位,再让小分配去填缝;反过来(小碎片先占坑)会把池切碎。
-- **泄漏定位**:Mono 持续爬升 → 双快照对比找增量对象(操作路径见 profiling.md);常见根因:静态集合越积越多、事件订阅未退、池 Release 没清引用字段(csharp-hotpath.md)。
-- **配套 C# 纪律**:控峰值优先于控均值;GC 频率高(演讲案例:9.42 次采样期)= 每帧小碎片分配 → 按 csharp-hotpath.md 清零。
+### 1.1 Mono Reserved (script memory) — "only rises, never falls; control the peak strictly"
 
-### 1.2 Unity Reserved(资源内存)——逐资源类型清单
-| 资源 | 官方优化点 | 备注 |
+- **Official criterion**: the Mono memory pool only grows and never shrinks (a Boehm characteristic — expansion is never returned), so **the peak is the lifetime footprint**. Every step upward in the report's green line (Reserved) is permanent. Frames dense with the red line mean the pool is expanding frequently, usually during a concentrated allocation period.
+- **Fragmentation mechanism**: Mono is a non-compacting memory pool, so allocating many small fragments fragments it — the pool looks large (high Unused) yet can't fit a new large object, and expands further.
+- **Official allocation strategy**: **"allocate large memory first, then small."** During loading, allocate the large blocks (pools, big arrays, resident caches) all at once first, then let small allocations fill the gaps; doing it the other way (small fragments claiming space first) shatters the pool.
+- **Leak localization**: a steadily climbing Mono line → compare two snapshots to find the growing objects (the procedure is in profiling.md). Common root causes: static collections accumulating, event subscriptions never removed, and pool Release not clearing reference fields (csharp-hotpath.md).
+- **Companion C# discipline**: controlling the peak matters more than the mean. A high GC frequency (the talk's case: 9.42 collections during the sampling period) = small fragment allocation every frame → zero it out per csharp-hotpath.md.
+
+### 1.2 Unity Reserved (asset memory) — a per-asset-type checklist
+
+| Asset | Official optimization | Notes |
 |------|-----------|------|
-| 网格/FBX | **关闭 Read/Write Enable,内存直接减半**(不需要 CPU 读写时) | 纹理同理 |
-| 纹理 | 分辨率**不超过 2048×2048**;UI 纹理**禁用 mipmaps**;图集饱和度不足就拆小(如 1024×512) | |
-| 纹理格式 | 当年:Android ETC / iOS PVRTC;**低配机坑:ETC2 在不支持的 GPU 上回退 RGBA32(4 倍内存)**→ ETC1+Alpha 分离 | 现代对应:统一 ASTC(engine-rendering.md §4),但"格式回退 4 倍"的检查思路不变——真机上核对实际格式 |
-| 动画 | 减帧数;开 **Optimize GameObject**;按需加载 clip,别全量常驻 | |
-| **资源重复率** | 官方公式:**重复资源大小 ÷ 总资源大小**;超标时**优先处理"体积大 × 重复次数多"的纹理** | 重复根因多为多 AssetBundle 冗余打包,划分依赖链解决 |
+| Meshes / FBX | **Disable Read/Write Enable and memory halves outright** (when the CPU doesn't need to read or write it) | The same applies to textures |
+| Textures | Resolution **no larger than 2048×2048**; **disable mipmaps** on UI textures; split under-filled atlases into smaller ones (e.g. 1024×512) | |
+| Texture formats | At the time: ETC on Android, PVRTC on iOS. **The low-end trap: ETC2 falls back to RGBA32 (4× memory) on GPUs that don't support it** → use ETC1 + separate alpha | Modern equivalent: standardize on ASTC (engine-rendering.md §4). But the "format fallback costs 4×" check remains valid — verify the actual format on device |
+| Animation | Reduce frame counts; enable **Optimize GameObject**; load clips on demand rather than keeping them all resident | |
+| **Asset duplication rate** | The official formula: **duplicate asset size ÷ total asset size**; when over budget, **prioritize textures that are both large and duplicated many times** | The root cause is usually redundant packing across multiple AssetBundles — solve it by partitioning the dependency chains |
 
-### 1.3 GFX Driver Reserved(图形驱动)——高了就查纹理与 Shader
-驱动侧内存高 = 纹理总量/格式问题 + Shader 变体膨胀(变体剥离见 engine-rendering.md §2)。
+### 1.3 GFX Driver Reserved (graphics driver) — when it's high, look at textures and shaders
 
-**经典案例(Unite 演讲,真龙霸业)**:为加载速度把所有纹理常驻不释放 → 纹理 80+MB、峰值 500MB;低端机(米4)平均帧率 10 帧。修法:细致加载(按需)+ 适时释放——"为加载牺牲内存"必须有机型分档预算兜底(wetest-bugly-fieldops.md §4 OOM)。
+High driver-side memory means a texture volume/format problem plus shader variant bloat (for variant stripping see engine-rendering.md §2).
 
-## §2 CPU:UPA 归因四分法
+**A classic case (from the Unite talk)**: keeping every texture resident and never releasing it, for the sake of load times → 80+ MB of textures and a 500 MB peak; on a low-end device (Mi 4) the average frame rate was 10 FPS. The fix: careful, on-demand loading plus timely release — "sacrificing memory for load times" must be backstopped by a per-tier memory budget (wetest-bugly-fieldops.md §4, OOM).
 
-官方经验:**"逻辑脚本耗时高于渲染,是 90% 项目的通病"**——先查脚本再怀疑引擎。
+## §2 CPU: UPA's four-way attribution split
 
-| 报告信号 | 归因动作 |
+Official experience: **"logic scripts costing more than rendering is the common ailment of 90% of projects"** — check scripts before suspecting the engine.
+
+| Report signal | Attribution action |
 |---------|---------|
-| RenderingTime 高 | DrawCall 数量驱动 → 减材质种类/合批(engine-rendering.md §1) |
-| ScriptTime 高 | 看 **Top10 耗时函数 + 单帧 GC Alloc 两张表**;**既高耗时又高分配的同源函数优先修**(一处修两病) |
-| PhysicsTime 高 | 物理配置(engine-rendering.md §3) |
-| Loading.UpdatePreloading 高 | 与实例化 GameObject/资源数量正相关 → 分帧/异步(下文 §2.1) |
+| High RenderingTime | Driven by DrawCall count → reduce material variety and batch (engine-rendering.md §1) |
+| High ScriptTime | Read **both tables: the top-10 costliest functions and per-frame GC Alloc**; **fix the functions that appear in both first** (one fix, two diseases) |
+| High PhysicsTime | Physics configuration (engine-rendering.md §3) |
+| High Loading.UpdatePreloading | Correlates with the number of GameObjects and assets being instantiated → spread across frames / go async (§2.1 below) |
 
-### 2.1 单帧过载治理(官方案例判据)
-- 案例:单帧一个加载函数 400ms(玩家体感卡 1 秒)——根因是"把所有加载任务简单粗暴塞进同一帧"。
-- **官方修法**:分帧加载(时间切片,模板见 jobs-burst-dots.md §4);UI 滚动列表"**少量加载**"——只建可视区,把构建耗时分散到多帧(即 ui-ugui-tmp.md §4 虚拟化)。
-- **流程性建议**(演讲原话方向):立项早期就规划预加载布局;**配置表自动化筛查**——用工具扫配表引用的资源量/尺寸超标项,把问题拦在提交期而不是测出来。现代对应:InstantiateAsync 批量+SetIntegrationTimeMS(engine-rendering.md §5)就是引擎内建的这套思路。
-- 瓶颈判定口径:frameTime 高 + GPU busy 低 = CPU 瓶颈(与 profiling.md 的分流法互为印证)。
+### 2.1 Treating single-frame overload (official case criteria)
 
-## §3 渲染:UPA 判据
+- The case: one loading function costing 400 ms in a single frame (which players felt as a full second of hitching) — the root cause was "crudely stuffing every loading task into the same frame."
+- **The official fix**: load across frames (time slicing; template in jobs-burst-dots.md §4); for scrolling UI lists, **"load a few at a time"** — build only the visible area and spread construction across frames (that is, virtualization, ui-ugui-tmp.md §4).
+- **Process recommendations** (the direction the talk gave): plan the preloading layout early in the project; **automate config-table screening** — use tooling to scan for assets referenced by config tables that exceed volume or size limits, catching the problem at commit time rather than in QA. The modern equivalent: bulk InstantiateAsync + SetIntegrationTimeMS (engine-rendering.md §5) is exactly this idea built into the engine.
+- Bottleneck criterion: high frameTime + low GPU busy = CPU bound (corroborating the split method in profiling.md).
 
-- **动态合批收益曲线判读**:报告黄线(合批节省的 DrawCall)高 = 合批收益好;低 = 白付 CPU 代价 → 调整或放弃动态合批。现代对应:SRP Batcher/GPU Resident Drawer 时代动态合批基本退役,但"**合批要看收益曲线,不是开了就赚**"的判读思想直接适用于 Frame Debugger 验证合批命中(engine-rendering.md §1)。
-- SetPassCalls 高 → 减 Pass 数、收敛材质种类;案例:材质过于复杂 → "要么关掉,要么简化材质"。
-- **Shader 数学优化清单**(官方原条目,移动端仍然成立):降低变量精度(half/fixed 能用就用)、避免数据类型转换、**避免幂/指数/三角函数,用近似方程替代**(查表/多项式近似)。
+## §3 Rendering: UPA criteria
 
-## §4 卡顿与 ANR:Bugly 监控原理 + 治理判据
+- **Reading the dynamic batching benefit curve**: a high yellow line in the report (DrawCalls saved by batching) means batching is paying off; a low one means you're paying CPU cost for nothing → adjust or abandon dynamic batching. Modern equivalent: dynamic batching is essentially retired in the SRP Batcher / GPU Resident Drawer era, but the reading discipline — **"batching must be judged by its benefit curve; turning it on isn't automatically a win"** — applies directly to verifying batch hits in the Frame Debugger (engine-rendering.md §1).
+- High SetPassCalls → reduce pass counts and converge material variety; the case: overly complex materials → "either turn it off or simplify the material."
+- **Shader math optimization checklist** (the original official entries, still valid on mobile): lower variable precision (use half/fixed where you can), avoid data type conversions, and **avoid power, exponential, and trigonometric functions, substituting approximations** (lookup tables or polynomial approximations).
 
-理解监控原理才能读懂上报数据:
+## §4 Stutter and ANR: Bugly's monitoring principle plus remediation criteria
 
-- **监控原理**(官方文档):检查主线程消息循环(Runloop)执行周期判定卡顿;默认以 **60 次/秒**频率对主线程执行栈采样;超过阈值(默认 5s)标记为疑似 ANR。
-- **长耗时消息判据**:ANR 上报附带 ANR 前一段 UI 线程消息调度时序—— **Wall Time > 200ms 的单条消息即认定为长耗时消息**,这就是治理对象。
-- **治理动作序列**:① 看 ANR 前消息时序图找长耗时消息 → ② 对应到采样栈(具体到函数)→ ③ 分类修:同步 IO/锁等待/Binder 调用挪出主线程(jobs-burst-dots.md §4 后台线程),Unity 侧对应"主线程只留渲染与轻逻辑";死循环/超长计算直接改算法或分帧。
-- **卡顿(未到 ANR)治理**:开启卡顿监控上报 → 卡顿栈按场景标签聚合 → Top 栈在 PerfDog+云真机复现 → Profiler 归因(闭环见 wetest-bugly-fieldops.md §4)。
-- iOS 侧同思路:主线程 Runloop 监测 + 死锁(Deadlock)检测是独立类别,注意锁的获取顺序纪律。
+You have to understand the monitoring principle to read the reported data:
 
-## §5 OOM:Bugly 内存监控体系——"OOM 不只是堆"
+- **Monitoring principle** (official docs): stutter is determined by checking the main thread's message loop (runloop) execution period; the main thread's call stack is sampled at **60 times per second** by default; exceeding the threshold (5 s by default) marks it as a suspected ANR.
+- **The long-message criterion**: ANR reports carry the UI thread's message dispatch timeline from just before the ANR — **any single message with Wall Time > 200 ms is deemed a long-running message**, and that is what you remediate.
+- **The remediation sequence**: (1) find the long-running message in the pre-ANR message timeline → (2) map it to the sampled stack (down to the function) → (3) fix by category: move synchronous IO, lock waits, and Binder calls off the main thread (jobs-burst-dots.md §4, background threads), which on the Unity side corresponds to "keep only rendering and light logic on the main thread"; infinite loops and very long computations get an algorithm change or frame slicing.
+- **Treating stutter that doesn't reach ANR**: enable stutter monitoring and reporting → aggregate stutter stacks by scene tag → reproduce the top stacks with PerfDog + a cloud device → attribute in the Profiler (for the loop see wetest-bugly-fieldops.md §4).
+- Same idea on iOS: main-thread runloop monitoring, with deadlock detection as its own category — mind the lock acquisition ordering discipline.
 
-Bugly 专业版把内存问题拆成**渐近监控**(资源快耗尽时提前抓现场上报,而不是等崩了拿不到数据):
+## §5 OOM: Bugly's memory monitoring system — "OOM isn't only the heap"
 
-| 监控维度 | 耗尽表现 | Unity 手游常见根因 |
+Bugly Professional breaks memory problems out under **progressive monitoring** (capturing and reporting the scene *before* a resource is exhausted, rather than waiting for the crash when the data is gone):
+
+| Monitoring dimension | How exhaustion shows up | Common root causes in Unity mobile games |
 |---------|---------|------------------|
-| Java/托管内存 | OOM 崩溃 | 资源常驻不释放(§1 案例)、托管泄漏 |
-| **FD(文件描述符)数** | 报 OOM 但堆不满;线程创建失败 | 下载并发不封顶、AssetBundle/文件句柄泄漏、socket 不关 |
-| **线程数** | `pthread_create failed` 型 OOM | 各 SDK/自研模块滥开线程池;治理:全局线程池收敛 |
-| **虚拟内存** | 32 位进程 ~3GB 上限耗尽(mmap 失败) | 大 AssetBundle 映射、图形驱动占用;64 位包是根治前提 |
-| Native 内存 | PSS 高但 Unity Profiler 看不见 | 插件/驱动分配;崩溃现场抓 PSS/VSS/VRAM 佐证 |
+| Java / managed memory | An OOM crash | Assets kept resident and never released (the §1 case), managed leaks |
+| **FD (file descriptor) count** | Reports OOM while the heap isn't full; thread creation fails | Uncapped download concurrency, leaked AssetBundle/file handles, unclosed sockets |
+| **Thread count** | `pthread_create failed`-style OOM | SDKs and in-house modules spawning thread pools freely; the fix is a converged global thread pool |
+| **Virtual memory** | A 32-bit process exhausting its ~3 GB limit (mmap failures) | Large AssetBundle mappings, graphics driver usage; a 64-bit build is the prerequisite for a real fix |
+| Native memory | High PSS that the Unity Profiler can't see | Plugin or driver allocation; capture PSS/VSS/VRAM at the crash site as corroboration |
 
-**治理要点**:① OOM 上报先分类型(堆/FD/线程/虚拟内存),别一律当内存泄漏查;② FD 与线程数是**数量红线**(Android 常见 FD 上限 1024、线程数受虚拟内存限制),上线前压测这两条曲线;③ 托管侧泄漏回 profiling.md 双快照,资源侧回 §1 清单;④ 快耗尽时的自救:响应 `Application.lowMemory` 释放缓存池/降质(wetest-bugly-fieldops.md §4)。
+**Remediation essentials**: (1) classify the OOM report by type first (heap / FD / threads / virtual memory) — don't investigate every one as a memory leak; (2) FD and thread counts are **hard numeric limits** (Android commonly caps FDs at 1024, and thread count is bounded by virtual memory) — stress-test both curves before launch; (3) managed-side leaks go back to the two-snapshot method in profiling.md, asset-side ones to the §1 checklist; (4) self-rescue when nearing exhaustion: respond to `Application.lowMemory` by releasing cache pools and reducing quality (wetest-bugly-fieldops.md §4).
 
-## §6 腾讯性能标准:采集口径与用法
+## §6 Tencent's performance standard: measurement definitions and usage
 
-WeTest 手游质量标准覆盖:**FPS、CPU 占用、PSS 内存、GPU 占用/显存(VBO)、网络流量、功耗、机型分档**七个维度。具体门槛数值按品类与机型档在平台上项目化配置(wetest.qq.com/solution/standard),**不要引用网传的固定数字**——正确做法是:立项时按目标机型矩阵在这七个维度各定一条红线,固化成 wetest-bugly-fieldops.md §2 那张验收基线表,之后每版本 PerfDog 跑分对表。
+The WeTest mobile game quality standard covers seven dimensions: **FPS, CPU usage, PSS memory, GPU usage / video memory (VBO), network traffic, power draw, and device tiering**. The specific thresholds are configured per project on the platform by genre and device tier (wetest.qq.com/solution/standard) — **don't cite the fixed numbers that circulate online.** The correct approach: at project kickoff, set one red line per dimension against your target device matrix, freeze it into the acceptance baseline table in wetest-bugly-fieldops.md §2, and run PerfDog against that table every version.
 
-## §7 C# 优化条目索引(本文提炼的腾讯系 C# 实践 → 落点)
+## §7 C# optimization index (the Tencent C# practices distilled here → where they land)
 
-| 腾讯系实践 | 落点 |
+| Tencent practice | Where it lands |
 |-----------|------|
-| Mono 只升不降 → 控峰值不控均值 | csharp-hotpath.md 全篇纪律的依据 |
-| 先大后小的分配顺序(防碎片) | 加载期集中预分配:池预热/大数组/缓存先行 |
-| 高耗时 + 高 GC Alloc 同源函数优先修 | 审查排序规则,并入 SKILL.md 输出规范 |
-| 单帧任务过载 → 分帧 | jobs-burst-dots.md §4 时间切片模板 |
-| UI 列表少量加载 | ui-ugui-tmp.md §4 虚拟化 |
-| 配置表自动化筛查资源超标 | 工程化防线,配合 CI 基线 |
-| 主线程长消息 >200ms 判据 | 主线程预算意识:重活后台化(jobs-burst-dots.md) |
-| 线程池收敛/FD 封顶 | 网络下载/IO 模块的并发上限设计 |
+| Mono only rises → control the peak, not the mean | The basis for the discipline throughout csharp-hotpath.md |
+| Allocate large before small (anti-fragmentation) | Concentrated pre-allocation during loading: pool warm-up, big arrays, and caches first |
+| Fix functions that are both time-expensive and allocation-heavy first | The review sort order, folded into the SKILL.md output specification |
+| Single-frame task overload → spread across frames | The time-slicing template in jobs-burst-dots.md §4 |
+| Load UI lists a few at a time | Virtualization in ui-ugui-tmp.md §4 |
+| Automated config-table screening for oversized assets | An engineering guardrail, paired with CI baselines |
+| The >200 ms main-thread long-message criterion | Main-thread budget awareness: move heavy work to the background (jobs-burst-dots.md) |
+| Converged thread pools / capped FDs | Concurrency limit design in the download and IO modules |

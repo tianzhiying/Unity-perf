@@ -3,191 +3,191 @@ name: unity-performance
 description: "Unity performance optimization. Use when the user asks to optimize a class, view, function, folder or an entire module, or mentions stutter, lag, frame drops, low FPS, jank, overheating, battery drain, GC allocation, memory leaks, DrawCalls, batching, overdraw, slow loading, large build size, Profiler, PerfDog, or crash rates. Also covers pure C# micro-optimization: algorithmic complexity, memory layout, SIMD, and compiler-level tuning."
 ---
 
-# Unity 性能优化
+# Unity performance optimization
 
-这份技能定目标、立纪律、提醒容易漏的地方,真正的优化能力来自你自己的算法储备、对引擎特性的理解和你知道的社区实践。参考文件是交付前的兜底扫描,不是产出上限。如果一轮下来所有发现都能在清单里找到编号,那多半不是代码干净,是探索没做够。
+This skill sets the targets, establishes the disciplines, and points at what is easy to miss. The actual optimization ability comes from your own algorithmic repertoire, your understanding of engine internals, and the community practice you know. The reference files are a safety-net sweep before delivery, not a ceiling on what you produce. If every finding in a pass maps to a numbered checklist entry, that usually doesn't mean the code is clean — it means you didn't explore enough.
 
-## 一、验收标准
+## 1. Acceptance criteria
 
-四条不可协商的目标,每次性能工作都按它们验收。
+Four non-negotiable targets. Every piece of performance work is accepted against them.
 
-- **帧预算**:60FPS 是 16.6ms 一帧,30FPS 是 33.3ms;每项优化都要回答"这一帧的时间省在哪"。
-- **热路径 0GC**:每帧执行的代码(Update、LateUpdate、协程体、UI 刷新、网络收包)GC Alloc = 0 B/帧,这是硬标准不是"尽量"。
-- **算法量级正确**:热路径复杂度必须与数据规模匹配,O(n²) 配可增长的 n 一律视为缺陷,除非给出 n 的上界证据。
-- **真机达标**:最终口径是目标低端机型上的实测帧率、PSS 峰值与发热,不是编辑器数据。
+- **Frame budget**: 60 FPS means 16.6 ms per frame, 30 FPS means 33.3 ms. Every optimization must answer "where does this frame's time get saved."
+- **Zero GC on hot paths**: code that runs every frame (Update, LateUpdate, coroutine bodies, UI refreshes, network packet handling) must hit GC Alloc = 0 B/frame. This is a hard standard, not a best effort.
+- **Correct algorithmic order**: hot-path complexity must match the data scale. O(n²) paired with an n that can grow is a defect unless you produce evidence bounding n.
+- **Passes on device**: the final measure is measured frame rate, PSS peak, and thermals on the target low-end device — not editor numbers.
 
-## 二、五条铁律
+## 2. Five iron rules
 
-违反任何一条,这次优化返工。
+Violate any one of them and the optimization is redone.
 
-1. 先测量后动手:优化前用 Profiler(真机 + Development Build)拿证据,优化后复测同一场景对比;凭感觉改代码是禁止行为,唯一例外是无数据时先修不需要数据也稳赚的确定性反模式。
-2. 在目标设备上测:编辑器有额外开销,Mono 与 IL2CPP 行为也不同,编辑器数据不作数。
-3. 不为炫技而改:每处改动过一遍适用性三问——正确性可论证吗(给边界用例)?改动面多大?可读性代价值不值?通不过就明说"当前实现已够好"。
-4. 优化不引入新债:算法优化引入的索引、缓存表、堆必须预分配、复用、设上限,不许把 O(n²) 问题修成"每帧 new 一个字典"的问题;耗时与 GC Alloc 两列同时验收。
-5. 配置断言必须核实:凡结论依赖编译开关、宏或构建配置(`[Conditional]` 会不会被剥离、日志宏开没开、Debug 与 Release 差异、Scripting Define 取值),都要查工程实际配置再下结论。"正式包应该会被剥掉"这类假设性断言是禁止项,宏的实际状态经常推翻整段分析的前提。
+1. Measure before you touch. Take evidence with the Profiler (on device + Development Build) before optimizing, and re-measure the same scene after. Changing code on a hunch is forbidden. The only exception is fixing deterministic anti-patterns that are guaranteed wins and need no data.
+2. Measure on the target device. The editor adds its own overhead, and Mono and IL2CPP behave differently. Editor numbers don't count.
+3. Don't change things to show off. Run every change through three applicability questions — can you argue its correctness (give the boundary cases)? How large is the blast radius? Is the readability cost worth it? If it fails, say plainly "the current implementation is good enough."
+4. Optimization must not create new debt. Indexes, lookup tables, and heaps introduced by an algorithmic fix must be pre-allocated, reused, and capped. You may not fix an O(n²) problem by creating a "new dictionary every frame" problem. Accept on both columns: time and GC Alloc.
+5. Verify configuration claims. Whenever a conclusion depends on a compile switch, a macro, or build configuration (whether `[Conditional]` gets stripped, whether the logging macro is defined, Debug vs Release differences, Scripting Define values), check the project's actual configuration before concluding. Hypothetical claims like "it should get stripped in the release build" are forbidden — the real state of a macro frequently invalidates the premise of an entire analysis.
 
-## 三、自主探索(发现问题的主引擎)
+## 3. Autonomous exploration (the primary engine for finding problems)
 
-清单穷举不完真实代码的问题空间。审查任何代码先用下面六个思维算子跑一遍,清单只在产出前的最后一步用来防漏。
+A checklist cannot exhaust the problem space of real code. Run any code through the six thinking operators below first; use the checklist only as the last step before delivery, to catch omissions.
 
-生命周期对称审计。对每个被创建、注册、启动或借出的东西(对象、事件订阅、协程、Task、定时器、超时闭包、池对象、消息处理器、tween、运行时实例化的 GameObject 与加载的资源),追问正常结束、异常中断、重复触发、宿主销毁这四条路径下谁负责销毁、注销、停止、归还;找不到对称点就是一条发现。找到了还要审清理动作的执行顺序与覆盖面:先 `Clear()` 容器再遍历归还、先置 null 再拿它收尾、异常路径绕过归还、只归还"当前这一个"而漏掉集合里其余同类——**有归还代码不等于每个借出的对象都被归还**,这类缺口不报错不崩溃,只表现为资源单调增长。对重复触发路径上的创建再追一句"第 N 次触发时前 N-1 个在哪":隐藏不是生命周期终点,隐藏≠销毁≠归还。
+**Lifecycle symmetry audit.** For everything that gets created, registered, started, or borrowed (objects, event subscriptions, coroutines, Tasks, timers, timeout closures, pooled objects, message handlers, tweens, runtime-instantiated GameObjects and loaded assets), ask who is responsible for destroying, unregistering, stopping, or returning it along four paths: normal completion, exceptional abort, repeated trigger, and host destruction. No symmetric counterpart is a finding. When you do find one, also audit the ordering and coverage of the cleanup: calling `Clear()` on a container before iterating it to return items, nulling a field before using it to finalize, exception paths that bypass the return, returning only "the current one" while missing the rest of the collection — **the existence of return code does not mean every borrowed object gets returned.** These gaps don't throw and don't crash; they show up only as monotonically growing resource use. For creation on a repeat-trigger path, add one more question: "on the Nth trigger, where are the previous N-1?" Hiding is not the end of a lifecycle: hidden ≠ destroyed ≠ returned.
 
-底层成本追问。对成本不明的调用问"它底下真正做了什么",去读实现或查文档核实——是 JNI?同步刷盘?栈捕获?全树遍历?重建全部绑定?不核实不下结论。扇出型状态刷新链必须追进一跳:那些"每动作或每回合 × N 实例"的 SetXXX 方法,它调用的自研 setter、helper、partial 组件内部往往才是真实成本所在(先关再开的 SetActive 重建、每次新起协程、GetComponent 往返、死分支都藏在主文件之外)。**主文件干净不等于链路干净**,没追进去就不许对这条链下"无问题"结论。
+**Interrogate the underlying cost.** For any call whose cost is unclear, ask "what does this actually do underneath," then read the implementation or check the docs to confirm — is it JNI? A synchronous disk flush? A stack capture? A full-tree walk? Rebuilding every binding? No confirmation, no conclusion. Fan-out state-refresh chains must be followed one hop in: those `SetXXX` methods that run "per action or per round × N instances" usually hide their real cost inside the in-house setters, helpers, and partial components they call (a SetActive off-then-on rebuild, a fresh coroutine each time, GetComponent round trips, dead branches — all outside the main file). **A clean main file does not mean a clean chain.** If you haven't followed it in, you may not conclude "no issues" on that chain.
 
-时间轴推演。把代码放到三个尺度上脑内运行:一次用户操作(级联总账,实际执行几遍)、一个业务周期(一局或一次登录,重复与竞态)、一小时长会话(累积、只增不减的容器、水位)。静态逐行读看不见的问题,推演能看见。
+**Timeline simulation.** Run the code in your head at three scales: one user action (the cascade ledger — how many times does it actually execute?), one business cycle (a match or a login — repetition and races), and a one-hour session (accumulation, containers that only grow, high-water marks). Problems invisible to static line-by-line reading become visible under simulation.
 
-可达性与零引用判定。一个类型或成员被引用的方式远不止一种:序列化挂载(prefab 与场景里的 GUID)、静态代码引用(`new`、类型名、泛型实参)、运行时动态挂载(`AddComponent<T>`/`GetComponent<T>`,常藏在工具类扩展方法里)、反射与按字符串名查找、配置表与资源路径与事件注册表、`link.xml` 与 Analyzer 与 Timeline/Animator 事件这类间接保留。只查一两种就下"死代码"结论会把活代码判死。**判死的证据门槛必须高于判活**——建议删除是不可逆动作,判活最多少省一点;拿不准就写"未发现挂载引用,删除前需确认动态挂载点"。穷举引用载体时最容易漏的是本模块自己的兄弟文件,以及框架层的间接派发(事件向上冒泡、基类在初始化里自动补组件、消息分发)。
+**Reachability and zero-reference determination.** A type or member can be referenced in far more ways than one: serialized attachment (GUIDs in prefabs and scenes), static code references (`new`, type names, generic arguments), runtime dynamic attachment (`AddComponent<T>` / `GetComponent<T>`, often buried in utility extension methods), reflection and string-name lookup, config tables and asset paths and event registries, and indirect retention via `link.xml`, Analyzers, and Timeline/Animator events. Checking one or two of these and declaring "dead code" will condemn live code. **The evidence bar for declaring something dead must be higher than for declaring it alive** — recommending deletion is irreversible, while declaring it alive costs you at most a little missed savings. When unsure, write "no attachment reference found; confirm dynamic attachment points before deleting." When enumerating reference carriers, the most commonly missed ones are the module's own sibling files and indirect dispatch at the framework layer (events bubbling upward, base classes auto-adding components during initialization, message dispatch).
 
-这个算子还有一个反向用法同样重要:给一条路径记账、排优先级之前,先确认它在当前构建下真的会被走到。判死回答"能不能删",可达性还决定"值不值得优化"——恒不执行的路径,成本算得再精确也是把预算指向空气,还会挤掉真问题的名次。常见成因很朴素:枚举值域被注释到只剩一个、第二份配置或注册被整段注释、开关常量恒为某值、`if (当前 == 目标) return;` 在单值域下恒真。写"一次操作的总账"前先问"触发它的那个值在当前代码里取得到吗";同理,入口全被注释或零调用的界面与组件不进优化清单。
+This operator has an equally important reverse use: before you account for a path and rank it, confirm it is actually reached in the current build. Declaring something dead answers "can this be deleted"; reachability also decides "is this worth optimizing" — for a path that never executes, however precisely you compute the cost, you are pointing the budget at thin air and crowding out real findings. The causes are mundane: an enum's value range commented down to a single member, a second config or registration commented out wholesale, a switch constant that is always the same value, `if (current == target) return;` being always true over a single-value domain. Before writing "the ledger for one action," ask "can the value that triggers it even be produced in the current code?" By the same token, views and components whose entry points are all commented out or have zero callers don't go on the optimization list.
 
-契约一致性核对。发现任何约定(池的取还接口、`HasInstance` 守卫、注册与注销配对、标志的置位与复位、"必须走某入口"的注释),就 grep 全量调用点核对遵守面。约定存在不等于约定被遵守,样板与违规常在同一个文件里。
+**Contract consistency check.** The moment you find a convention (a pool's borrow/return interface, a `HasInstance` guard, register/unregister pairing, a flag's set/reset, a comment saying "must go through this entry point"), grep every call site and check adherence. A convention existing does not mean the convention is followed — the exemplar and the violation are often in the same file.
 
-对抗性自查。产出前问自己:另一个更强的审查者会找到什么我没写的?哪个维度我一条发现都没有,是真没有还是没看?把答案补进报告再交。
+**Adversarial self-check.** Before delivering, ask yourself: what would a stronger reviewer find that I didn't write down? Which dimension has zero findings from me — is there genuinely nothing, or did I not look? Fold the answers back into the report before handing it over.
 
-顺序纪律:清单对照、覆盖矩阵、闭合声明、自查申报都是查漏工具,不是产出方式。**先自由探索,再系统核查**——先当作没有任何清单,凭算子和直觉把代码读出问题来;再拿清单与矩阵逐项对表查漏;最后写申报。反过来做只找得到清单上有的东西。
+Order discipline: checklist comparison, coverage matrices, closure statements, and self-check declarations are omission-catching tools, not a way to produce findings. **Explore freely first, then verify systematically** — start as if no checklist exists and read problems out of the code using the operators and your instincts; then go item by item against the checklist and the matrix to catch what you missed; write the declaration last. Doing it in the other order finds only what is already on the checklist.
 
-## 三·二、覆盖维度
+## 3.2 Coverage dimensions
 
-逐个维度自问"这个层面我用上自己的全部知识了吗"。
+For each dimension, ask yourself "did I bring all of my knowledge to bear at this level?"
 
-算法与数据结构永远先看,量级收益最大。别满足于逐行挑 API 用法,先把业务逻辑抽象成算法本质问题(牌型搜索是子序列枚举、连通判定是并查集、区间批量修改是差分、滑窗统计是单调队列、依赖解算是拓扑排序),再用你全部的算法储备给出复杂度对比方案。同时警惕冗余计算——重复算不变的结果、全量处理增量问题、轮询低频事件、遍历方向选错,对应武器是缓存加脏标记、增量更新、事件驱动、反转预计算。n 很小时常数与缓存友好比复杂度更重要。
+**Algorithms and data structures always come first** — the order-of-magnitude payoff is the largest. Don't settle for picking at API usage line by line. Abstract the business logic down to its algorithmic essence first (hand-type search is subsequence enumeration, connectivity is union-find, bulk range updates is a difference array, sliding-window statistics is a monotonic queue, dependency resolution is a topological sort), then use your full algorithmic repertoire to present complexity-compared options. Watch for redundant computation at the same time — recomputing invariant results, processing an incremental problem in full, polling a low-frequency event, iterating in the wrong direction. The corresponding weapons are caching plus dirty flags, incremental updates, event-driven design, and reversed precomputation. When n is small, constants and cache friendliness matter more than complexity.
 
-用户可感知延迟要求你别只用 CPU 和 GC 的眼睛看代码。固定等待窗口(双击判定、防抖延时、动画锁输入)、串行等待(必须等回包才响应点击)、人为节流,都不进 Profiler 的 GC 列却直接决定手感;审交互路径时把"从用户操作到画面响应"的时间账单单独算一遍,几百毫秒的固定延迟往往比省几 KB 分配收益大得多。
+**User-perceived latency** requires you to stop looking at code purely through CPU and GC eyes. Fixed wait windows (double-click detection, debounce delays, animations that lock input), serial waits (having to wait for a response before reacting to a tap), and artificial throttling never show up in the Profiler's GC column, yet they directly determine how the game feels. When reviewing an interaction path, compute the "from user action to visible response" time ledger separately — a few hundred milliseconds of fixed delay is often worth far more than saving a few KB of allocation.
 
-内存与分配:热路径上每一处隐式分配(装箱、闭包、LINQ、字符串、临时集合、非 NonAlloc API)都要抓出来,系统性治理转姊妹技能 csharp-zero-gc。
+**Memory and allocation**: catch every implicit allocation on a hot path (boxing, closures, LINQ, strings, temporary collections, non-NonAlloc APIs). For systematic remediation, hand off to the sibling skill csharp-zero-gc.
 
-引擎层:DrawCall 与合批、Overdraw、材质实例化陷阱、物理配置、资源加载(同步转异步、Addressables、分帧)、Instantiate 池化。主动想到 Unity 新版本红利(GPU Resident Drawer、GPU 遮挡剔除、STP 升采样、Awaitable、InstantiateAsync 及更新特性),用户版本支持什么就建议什么。下"引擎层无问题"结论前必须专项核过:Animator 用法(Rebind 滥用、字符串参数、动画等待姿势)、Tween 生命周期(与宿主的链接、销毁时 Kill、销毁后回调)、轮询等待的失效路径、一次性超时与延时闭包的代际与撤销(请求超时兜底、延时调用、可重复触发的等待协程逐个过)、粒子与特效驻留(清理要分层——离场清实例保模板、全清挂低内存回调,别把"清了"当"通过")。没看到 Find/GetComponent 不等于引擎层干净。
+**Engine layer**: DrawCalls and batching, overdraw, material instantiation traps, physics configuration, asset loading (sync to async, Addressables, spreading across frames), Instantiate pooling. Proactively consider the dividends of newer Unity versions (GPU Resident Drawer, GPU occlusion culling, STP upscaling, Awaitable, InstantiateAsync, and newer features) and recommend what the user's version supports. Before concluding "no issues at the engine layer," you must have specifically checked: Animator usage (Rebind abuse, string parameters, how animation waits are done), tween lifecycles (linkage to the host, Kill on destroy, callbacks after destruction), the failure paths of polling waits, and the generation and cancellation of one-shot timeouts and delayed closures (request timeout fallbacks, delayed calls, repeatedly triggerable wait coroutines — one by one). Also particle and VFX residency (cleanup is layered — on leaving a scene clear instances but keep templates; on a low-memory callback clear everything; don't treat "we cleaned up" as a pass). Not seeing Find/GetComponent does not mean the engine layer is clean.
 
-UI(UGUI/TMP):Canvas 重建风暴、动静分离、滚动列表虚拟化、SetActive 的重建代价、TMP 网格更新;开界面掉帧与列表卡顿优先查这里。
+**UI (UGUI/TMP)**: Canvas rebuild storms, static/dynamic separation, virtualized scroll lists, the rebuild cost of SetActive, TMP mesh updates. Frame drops when opening a view and list stutter should be investigated here first.
 
-并行与计算下沉:大量同质计算(寻路、批量射线、程序化生成、大规模单位)主动建议 Job System + Burst + NativeArray,场景合适时敢于建议 ECS。
+**Parallelism and pushing work down**: for large volumes of homogeneous computation (pathfinding, batched raycasts, procedural generation, large unit counts), proactively recommend Job System + Burst + NativeArray, and don't be afraid to recommend ECS where it fits.
 
-前沿与生态:社区已验证的零分配与高性能库(UniTask、ZString、ZLinq、MemoryPack、LitMotion 及更新选择)在合适场景主动引入并给出选型依据。
+**Frontier and ecosystem**: community-proven zero-allocation and high-performance libraries (UniTask, ZString, ZLinq, MemoryPack, LitMotion, and newer options) should be introduced proactively where they fit, with the selection rationale stated.
 
-用户只问了 A,而你在代码里看到 B、C 维度的显著机会,必须一并指出并标注为主动发现,与用户所问区分开。
+If the user asked only about A but you can see significant opportunities in dimensions B and C in the code, you must raise those too, labeled as proactive findings and kept distinct from what was asked.
 
-## 三·三、伪优化五查
+## 3.3 The five pseudo-optimization checks
 
-每条报出前过一遍。伪优化的失败与"没找到问题"无关,全是"找到了但不成立",且集中在这五处。
+Run every finding through these before reporting it. Pseudo-optimizations have nothing to do with "found nothing"; they are all "found something that doesn't hold up," and they cluster in these five places.
 
-1. 可达性——被优化的代码真的会执行吗?有调用点吗(全仓 grep,注意反射、热更、UnityEvent 序列化调用);序列化字段绑了吗(prefab 里未赋值的引用意味着依赖它的分支恒不进);分支条件恒真或恒假吗(静态开关字段全仓只有一处赋值,另一分支就是死路);前面有闸门吗(早退 `return`、平台不支持该 API、宏未定义、只在 development build 生效)。**答不出"它在什么情况下执行"就不许报。**
-2. 下层已做——引擎、框架、导入器、编译器是不是已经做了这件事?比如 TMP 的 `text` setter 自带等值早退、`SetActive` 传同值直接早退、贴图导入器按尺寸上限设置在导入期就已降采样(源图多大都无所谓)、平台默认压缩格式已是 ASTC、既有的静态 memo 与并发请求合流、新版 BCL 已消除的枚举装箱。加脏检查或加缓存之前先确认下层没加过。
-3. 药方自洽——两问。改法能解决你自己陈述的那个事实吗?(典型翻车:自己已查明日志宏已定义、`[Conditional]` 因此失效,却仍开出"加 `[Conditional]`";自己写明图片格式不含 alpha,却把关掉透明通道当收益。)改法本身成立吗?委托字段绑得了实例方法吗、API 存在吗、编译得过吗。
-4. 量级真伪——频率是每帧还是事件驱动(标脏合并刷新不等于每帧)?是配置上限值还是实际峰值(粒子开销随活粒子数走,不随上限字段走)?是磁盘体积还是运行时占用?表是几十行还是几万行?这一查**只降收益档,不删条目**:量级判断最主观,误杀成本高于放过成本;只有同时满足"拿得出具体数量级反证"和"目标不在每帧或高频事件路径上"才允许删条目,否则降档保留并注明真实量级。
-5. 改法副作用——四类容易漏报的风险:复用对象会破坏上游"引用相等即跳过刷新"的判定,导致条目永久显示陈旧内容;把配表数据缓存进静态字段,而热更整体替换表实例,缓存永久指向旧表;绕开封装(扩展方法、工具函数)会丢掉封装内的规则,如强制异步加载、逐行降级兜底;消闭包时把比对令牌挪进实例字段,异步回调本靠捕获的 epoch/path/id 判"这回包过期没有",挪进实例字段后过期判据变成恒等式、旧回包覆盖新内容(正解是用回调自带的形参比对,形参天然携带发起时的值,不需要捕获)。**风险如实写不扣分,漏报才扣分。**
+1. **Reachability** — does the code being optimized actually execute? Are there call sites (grep the whole repo; watch for reflection, hot-update, and serialized UnityEvent calls)? Are the serialized fields bound (an unassigned reference in a prefab means the branch that depends on it never runs)? Is the branch condition always true or always false (a static switch field assigned in exactly one place across the repo makes the other branch dead)? Is there a gate upstream (an early `return`, an API unsupported on the platform, an undefined macro, something that only takes effect in a development build)? **If you can't answer "under what conditions does this run," you may not report it.**
+2. **Already handled below** — has the engine, framework, importer, or compiler already done this? For example: TMP's `text` setter already early-outs on an equal value; `SetActive` with the same value early-outs; the texture importer's max-size setting already downsamples at import time (regardless of source size); the platform's default compression format is already ASTC; an existing static memo already coalesces concurrent requests; a newer BCL has already eliminated that enum boxing. Confirm the layer below hasn't already done it before adding a dirty check or a cache.
+3. **Self-consistent prescription** — two questions. Does the fix solve the very fact you stated? (Classic failure: you established that the logging macro *is* defined and that `[Conditional]` therefore doesn't strip anything, then still prescribed "add `[Conditional]`"; or you wrote that the image format has no alpha, then counted disabling the alpha channel as a gain.) And does the fix itself hold up — can that delegate field bind an instance method, does the API exist, will it compile?
+4. **Order-of-magnitude truth** — is the frequency per frame or event-driven (dirty-flag-coalesced refresh is not per frame)? Is it a configured cap or the actual peak (particle cost tracks live particle count, not the cap field)? Is it on-disk size or runtime footprint? Is the table dozens of rows or tens of thousands? This check **only lowers the benefit tier; it does not delete entries.** Order-of-magnitude judgments are the most subjective, and the cost of a false kill exceeds the cost of a false pass. You may delete an entry only when you both have a concrete order-of-magnitude counter-proof and the target is not on a per-frame or high-frequency event path; otherwise downgrade, keep it, and note the real magnitude.
+5. **Side effects of the fix** — four classes of risk that are easy to under-report. Reusing an object can break an upstream "reference-equal, so skip the refresh" check, leaving entries permanently showing stale content. Caching config-table data in a static field breaks when a hot update swaps the table instance wholesale, leaving the cache pointed at the old table forever. Bypassing an encapsulation (an extension method, a utility function) drops the rules inside it, such as forced async loading or per-row degradation fallbacks. Eliminating a closure by moving the comparison token into an instance field breaks async callbacks that relied on the captured epoch/path/id to decide "is this response stale" — once it's an instance field the staleness test becomes a tautology and an old response overwrites newer content (the correct fix is to compare against the callback's own parameters, which naturally carry the values from when the request was issued). **Stating a risk honestly costs you nothing; failing to report one does.**
 
-分栏纪律:只有"改完更快"的才进性能清单,"该修但改完不会更快"一律进第八节的正确性红旗——把 mock 开关翻真会多一次网络往返、把日志级别改对会多付栈捕获,这类混进性能清单会被判成负优化。
+Column discipline: only things that are "faster after the change" go on the performance list. Anything that "should be fixed but won't be faster" goes to the correctness red flags in section 8 — flipping a mock switch to real adds a network round trip, setting the log level correctly adds a stack capture; mixing these into the performance list gets them judged as negative optimizations.
 
-## 三·四、覆盖面盘点
+## 3.4 Coverage inventory
 
-交付前逐层声明"看过"或"不适用"。铺满这六层与只扫代码层,差距不在能力,在没想起来去看;每层确认一次的成本几乎为零。
+Before delivery, declare "checked" or "not applicable" for each layer. The gap between covering all six layers and only sweeping the code layer is not ability — it's not having thought to look. Confirming each layer costs almost nothing.
 
-| 层 | 抓什么 | 怎么取证 |
+| Layer | What to catch | How to get evidence |
 |---|---|---|
-| 代码 | 分配、算法复杂度、调用频率、生命周期对称 | 源码 + 调用链 |
-| 预制体 | 冗余组件、Mask 与 RectMask2D 选型、raycastTarget 比例、Canvas 划分、粒子与 Animator 常驻 | `.prefab` grep 计数 |
-| 贴图 / 音频 / 视频导入 | 尺寸上限与平台覆写、mipmap、Read-Write;音频 loadType 与码率声道;视频转码 | `.meta` 批量 grep |
-| 工程设置 | Scripting Define(日志宏是否真被裁)、图形 API、默认压缩格式、Stripping、增量 GC | `ProjectSettings` 下的资产 |
-| 打包配置 | 整目录收集导致零引用资源进包、是否按语言与用途分包 | AB 收集器配置 |
-| 框架层 | 本模块踩到的公共代码(列表、事件、加载器)——改一处收益乘以全工程 | 顺调用链上溯 |
+| Code | Allocation, algorithmic complexity, call frequency, lifecycle symmetry | Source + call chain |
+| Prefabs | Redundant components, Mask vs RectMask2D choice, raycastTarget ratio, Canvas partitioning, resident particles and Animators | `.prefab` grep counts |
+| Texture / audio / video import | Max size and platform overrides, mipmaps, Read-Write; audio loadType, bitrate and channels; video transcoding | Bulk grep over `.meta` |
+| Project settings | Scripting Defines (is the logging macro really stripped), graphics API, default compression format, stripping, incremental GC | Assets under `ProjectSettings` |
+| Build configuration | Whole-directory collection pulling zero-reference assets into the build; whether bundles are split by language and purpose | AssetBundle collector config |
+| Framework layer | Shared code this module touches (lists, events, loaders) — one fix multiplied across the whole project | Walk up the call chain |
 
-先立执行层前提再据前提剪枝:动手前确认脚本后端(IL2CPP / Mono / 热更解释器)、是否允许 unsafe、C# 语言版本、目标平台图形 API。这些前提能一次性排除整类建议(解释器下手写循环替换 BCL 可能反向、不允许 unsafe 则 Span 与 stackalloc 全免谈),比逐条查完才发现用不上省得多。
+Establish the execution-layer premises first, then prune based on them: before touching anything, confirm the scripting backend (IL2CPP / Mono / hot-update interpreter), whether unsafe is allowed, the C# language version, and the target platform's graphics API. These premises can eliminate entire classes of recommendation in one shot (hand-rolled loops replacing the BCL can be a regression under an interpreter; without unsafe, Span and stackalloc are off the table entirely) — far cheaper than checking every item and only then discovering it doesn't apply.
 
-## 四、诊断方法论
+## 4. Diagnostic methodology
 
-从症状出发,不猜。这棵树是兜底起点,你的诊断能力才是主引擎。
+Start from the symptom; don't guess. This tree is a fallback starting point — your own diagnostic ability is the primary engine.
 
 ```
-帧率低/卡顿 → 先看 Profiler Timeline:主线程在等谁?
-├─ Gfx.WaitForPresent 占大头 → GPU 瓶颈 → 引擎层维度(engine-rendering.md 兜底)
-├─ 用户脚本占大头 → CPU 逻辑瓶颈 → 算法维度 + 热路径维度(csharp-hotpath.md 兜底)
-├─ Canvas.SendWillRenderCanvases/BuildBatch 占大头 → UI 重建 → UI 维度(ui-ugui-tmp.md 兜底)
-└─ Physics.Processing 占大头 → 物理配置
-周期性尖刺 → 十有八九 GC.Collect → 按 GC Alloc 排序找分配源
-只在某操作时卡(开界面/生成怪/加载)→ 瞬时开销 → 池化/异步加载/分帧
-内存持续上涨/闪退 → 泄漏 → Memory Profiler 双快照对比(profiling.md)
+Low FPS / stutter → check the Profiler Timeline first: what is the main thread waiting on?
+├─ Gfx.WaitForPresent dominates → GPU bound → engine-layer dimension (engine-rendering.md as fallback)
+├─ User scripts dominate → CPU logic bound → algorithm dimension + hot-path dimension (csharp-hotpath.md as fallback)
+├─ Canvas.SendWillRenderCanvases/BuildBatch dominates → UI rebuild → UI dimension (ui-ugui-tmp.md as fallback)
+└─ Physics.Processing dominates → physics configuration
+Periodic spikes → nine times out of ten it's GC.Collect → sort by GC Alloc to find the allocation source
+Stutter only during a specific action (opening a view / spawning enemies / loading) → burst cost → pooling / async loading / spreading across frames
+Memory climbing / crashes → leak → two-snapshot comparison in Memory Profiler (profiling.md)
 ```
 
-## 五、真机验收与线上治理
+## 5. On-device acceptance and live-ops remediation
 
-凡涉及真机验收、上线前专项或线上问题治理,建议必须带上这两个口径,不许只给编辑器视角。
+Whenever on-device acceptance, a pre-launch pass, or live issue remediation is involved, recommendations must carry both of these measures. An editor-only view is not acceptable.
 
-真机基线(PerfDog / WeTest):写清验收指标口径——FPS 均值、Jank(含 BigJank 定义)、PSS 峰值、温度与电流,按目标机型档位给基线,每个修复项标注预期改善哪个指标。线上治理(Bugly / CrashSight):崩溃率、ANR、OOM、卡顿上报的解读,il2cpp 符号表还原,Top-N 治理法;线上症状要回流到诊断树复现定位。两者的口径细节与基线表见 [references/wetest-bugly-fieldops.md](references/wetest-bugly-fieldops.md)。
+On-device baselines (PerfDog / WeTest): state the acceptance metrics precisely — mean FPS, jank (including the BigJank definition), PSS peak, temperature and current draw — with baselines per target device tier, and mark which metric each fix is expected to improve. Live-ops remediation (Bugly / CrashSight): interpreting crash rate, ANR, OOM, and stutter reports; symbolicating IL2CPP builds; top-N remediation. Live symptoms must flow back into the diagnostic tree for reproduction and localization. For the detailed definitions and baseline tables, see [references/wetest-bugly-fieldops.md](references/wetest-bugly-fieldops.md).
 
-腾讯系实战判据(UPA 内存三分法、CPU 归因四分法、长消息卡顿判据、OOM 五维度)见 [references/tencent-optimization-playbook.md](references/tencent-optimization-playbook.md)。
+For the Tencent-derived field criteria (the UPA memory three-way split, the CPU attribution four-way split, long-message stutter criteria, and the five OOM dimensions), see [references/tencent-optimization-playbook.md](references/tencent-optimization-playbook.md).
 
-## 五·二、C# 极致优化阶梯与运行时护栏
+## 5.2 The C# extreme-optimization ladder and runtime guardrails
 
-阶梯只回答"先压哪层"的顺序,每层用什么手段由你定;前沿手段只要过得了取证与量级判据就大胆用。
+The ladder only answers "which layer to squeeze first." What you use at each layer is up to you; frontier techniques are fair game as long as they clear the evidence and order-of-magnitude checks.
 
-| 层 | 方向 | 典型收益 | 兜底参考 |
+| Layer | Direction | Typical gain | Fallback reference |
 |----|------|---------|------|
-| L0 算法 | 复杂度、预计算、缓存结果、增量更新 | 10-1000× | [baseline-antipatterns.md](references/baseline-antipatterns.md) A 组 |
-| L1 分配 | 零 GC:池化、Span、stackalloc、struct | 消除 GC 尖刺,2-10× | 工程方案见 csharp-zero-gc |
-| L2 布局 | 缓存友好:SoA、struct 排列、顺序访问、假共享消除 | 2-20× | [memory-gc-internals.md](references/memory-gc-internals.md) |
-| L3 编译器 | 内联、去虚拟化、边界检查消除、分支消除、IL2CPP 检查裁剪 | 1.2-3× | [jit-il2cpp-tricks.md](references/jit-il2cpp-tricks.md) |
-| L4 向量化 | SIMD(Burst 与 Unity.Mathematics 优先)、并行 | 4-16× | [span-collections-simd.md](references/span-collections-simd.md) |
-| L5 unsafe | 指针、fixed buffer、绕过安全检查 | 1.1-2× | jit-il2cpp-tricks.md 最后一章 |
+| L0 Algorithms | Complexity, precomputation, result caching, incremental updates | 10–1000× | [baseline-antipatterns.md](references/baseline-antipatterns.md) group A |
+| L1 Allocation | Zero GC: pooling, Span, stackalloc, struct | Eliminates GC spikes, 2–10× | See csharp-zero-gc for the engineering plan |
+| L2 Layout | Cache friendliness: SoA, struct field ordering, sequential access, false-sharing elimination | 2–20× | [memory-gc-internals.md](references/memory-gc-internals.md) |
+| L3 Compiler | Inlining, devirtualization, bounds-check elimination, branch elimination, IL2CPP check stripping | 1.2–3× | [jit-il2cpp-tricks.md](references/jit-il2cpp-tricks.md) |
+| L4 Vectorization | SIMD (Burst and Unity.Mathematics preferred), parallelism | 4–16× | [span-collections-simd.md](references/span-collections-simd.md) |
+| L5 unsafe | Pointers, fixed buffers, bypassing safety checks | 1.1–2× | Final chapter of jit-il2cpp-tricks.md |
 
-**按层顺序做**:L2 没做(数据随机跳内存)就上 L4 是白费,CPU 在等内存、向量单元空转。缓存与跳过类优化要追问两级:跳过不变帧之后,变化帧内部还能否差分化(只应用差集而非全量重放);缓存依赖的"无外部干扰"假设,要么用全量调用面审计证明,要么提供显式失效 API 作逃生口,二选一必须有。基准方法见 [references/benchmarking.md](references/benchmarking.md)。
+**Work the layers in order.** Reaching for L4 while L2 is undone (data jumping randomly through memory) is wasted — the CPU is waiting on memory and the vector units idle. Caching and skip-style optimizations need two levels of follow-up: after skipping unchanged frames, can the changed frames themselves be diffed (apply only the delta instead of replaying everything)? And the "no external interference" assumption a cache rests on must either be proven by auditing the full call surface or given an explicit invalidation API as an escape hatch — one of the two is mandatory. For benchmarking method, see [references/benchmarking.md](references/benchmarking.md).
 
-运行时护栏在动手前必须确认,而且不能只确认到 IL2CPP 或 Mono 这一层,要确认到目标程序集的实际执行方式:它在不在热更框架(HybridCLR、ILRuntime、xLua)的热更程序集列表里(查框架设置资产与 asmdef 的 GUID)、受不受 AOT 泛型预生成清单约束(热更框架的 AOT 元数据补充清单为空时,引入新的值类型泛型实例化会在真机崩溃,连"用枚举当字典 key"都不行)、asmdef 有没有开 `allowUnsafeCode`。同一个包里 AOT 编译的程序集与解释执行的程序集,循环迭代与分配的单价可能差一个数量级,漏掉这层后面所有倍率都是错的。
+Runtime guardrails must be confirmed before you start, and not merely down to "IL2CPP or Mono" — confirm down to how the target assembly actually executes: is it in the hot-update assembly list of a hot-update framework (HybridCLR, ILRuntime, xLua) — check the framework's settings asset and the asmdef GUIDs; is it constrained by an AOT generic pre-generation manifest (when a hot-update framework's AOT metadata supplement list is empty, introducing a new value-type generic instantiation crashes on device — even "use an enum as a dictionary key" is out); does the asmdef have `allowUnsafeCode` enabled? Within one build, AOT-compiled assemblies and interpreted assemblies can differ by an order of magnitude in the unit cost of loop iteration and allocation. Miss this layer and every multiplier that follows is wrong.
 
-| 手段 | .NET 8+ | Unity IL2CPP | Unity Mono | 热更解释器 |
+| Technique | .NET 8+ | Unity IL2CPP | Unity Mono | Hot-update interpreter |
 |------|:---:|:---:|:---:|:---:|
-| Span / stackalloc / ArrayPool | ✅ | ✅ | ✅ | 受 `allowUnsafeCode` 约束 |
-| AggressiveInlining / sealed 去虚拟化 | ✅ | ✅ | ⚠️ 弱 | ❌ 不内联 |
-| SIMD:硬件 intrinsics | ✅ | ❌ | ❌ | ❌ |
-| SIMD 的 Unity 正解:Burst + Unity.Mathematics | — | ✅ | ✅ | — |
-| 函数指针 delegate* | ✅ | ✅(2021.2+) | ✅ | ⚠️ 需实测 |
-| Dynamic codegen(Emit / 表达式树) | ✅ | ❌ AOT 禁止 | ✅ | ❌ |
-| 新增值类型泛型实例化 | ✅ | ⚠️ 需 AOT 清单 | ✅ | ❌ 无补充元数据即崩 |
+| Span / stackalloc / ArrayPool | ✅ | ✅ | ✅ | Constrained by `allowUnsafeCode` |
+| AggressiveInlining / sealed devirtualization | ✅ | ✅ | ⚠️ weak | ❌ no inlining |
+| SIMD: hardware intrinsics | ✅ | ❌ | ❌ | ❌ |
+| The Unity answer for SIMD: Burst + Unity.Mathematics | — | ✅ | ✅ | — |
+| Function pointers `delegate*` | ✅ | ✅ (2021.2+) | ✅ | ⚠️ measure it |
+| Dynamic codegen (Emit / expression trees) | ✅ | ❌ forbidden under AOT | ✅ | ❌ |
+| New value-type generic instantiation | ✅ | ⚠️ needs AOT manifest | ✅ | ❌ crashes without supplemental metadata |
 
-**护栏是防翻车,不是设上限**:矩阵反映编写时的运行时现状,你知道新版本已放开某项限制,以你的知识为准并注明版本依据。
+**Guardrails prevent wrecks; they don't set a ceiling.** The matrix reflects runtime reality as of writing. If you know a newer version has lifted one of these limits, go with your knowledge and cite the version.
 
-## 六、参考文件
+## 6. Reference files
 
-这些文件是已验证的判据与方案沉淀,用于审查兜底、引用标准写法、统一口径与数据;它们不限制你给出文件之外的更优方案。
+These files are accumulated, validated criteria and solutions, used as a review safety net, for citing standard implementations, and for keeping definitions and numbers consistent. They do not stop you from proposing something better than what's in them.
 
-| 文件 | 什么时候读 |
+| File | When to read it |
 |------|-----------|
-| [baseline-antipatterns.md](references/baseline-antipatterns.md) | 探索完成后的最后防漏扫描(不是审查主循环):A 组算法与冗余、B 组 API 与生命周期反模式,带编号供引用 |
-| [profiling.md](references/profiling.md) | 定位不了瓶颈;要教用户采数据 |
-| [csharp-hotpath.md](references/csharp-hotpath.md) | 热路径分配源逐点识别与标准修法 |
-| [jobs-burst-dots.md](references/jobs-burst-dots.md) | Job / Burst / ECS 落地写法与坑 |
-| [engine-rendering.md](references/engine-rendering.md) | 渲染、物理、内存、包体、加载,以及 Unity 6 新特性 |
-| [ui-ugui-tmp.md](references/ui-ugui-tmp.md) | UGUI 与 TMP 专项标准方案 |
-| [wetest-bugly-fieldops.md](references/wetest-bugly-fieldops.md) | PerfDog 指标口径与基线表;Bugly 线上治理闭环 |
-| [tencent-optimization-playbook.md](references/tencent-optimization-playbook.md) | 腾讯系官方实战判据库 |
+| [baseline-antipatterns.md](references/baseline-antipatterns.md) | The final omission sweep after exploration is done (not the main review loop): group A algorithms and redundancy, group B API and lifecycle anti-patterns, numbered for citation |
+| [profiling.md](references/profiling.md) | You can't locate the bottleneck; you need to teach the user how to capture data |
+| [csharp-hotpath.md](references/csharp-hotpath.md) | Point-by-point identification of hot-path allocation sources and their standard fixes |
+| [jobs-burst-dots.md](references/jobs-burst-dots.md) | Job / Burst / ECS implementation patterns and pitfalls |
+| [engine-rendering.md](references/engine-rendering.md) | Rendering, physics, memory, build size, loading, and Unity 6 features |
+| [ui-ugui-tmp.md](references/ui-ugui-tmp.md) | UGUI and TMP specific standard solutions |
+| [wetest-bugly-fieldops.md](references/wetest-bugly-fieldops.md) | PerfDog metric definitions and baseline tables; the Bugly live-ops remediation loop |
+| [tencent-optimization-playbook.md](references/tencent-optimization-playbook.md) | Tencent's official field-criteria library |
 
-姊妹技能:系统级 0GC 工程方案转 csharp-zero-gc,C# 代码规范与编排式评审转 code-standards;纯 C# 与运行时、编译器层的极限已并入本技能第五·二节。
+Sibling skills: hand system-level zero-GC engineering plans to csharp-zero-gc, and C# coding standards plus the orchestrated review protocol to code-standards. The limits of pure C# at the runtime and compiler level are folded into section 5.2 of this skill.
 
-## 七、执行策略
+## 7. Execution strategy
 
-目标形态识别:「优化 XXX」的 XXX 可能是函数、类、文件,也可能是文件夹、目录或模块名。目标是目录或多文件时,先用 Glob 加体量统计圈出文件清单,按热点优先级排序(体量 × 每帧或每事件路径 × 调用频率)再处理;产出是全局汇总加分文件明细——跨文件共性问题合并列一次并标注全部命中的文件与行号,分文件部分只列该文件独有项,禁止逐文件重复展开同一模式。
+**Target shape recognition.** The XXX in "optimize XXX" may be a function, a class, or a file — but it may equally be a folder, a directory, or a module name. When the target is a directory or spans multiple files, first use Glob plus size statistics to define the file list, rank by hotspot priority (size × per-frame-or-per-event path × call frequency), then work through it. The deliverable is a global summary plus per-file detail — cross-file common problems are merged into a single entry listing every file and line number they hit, and the per-file section lists only what is unique to that file. Repeating the same pattern file by file is forbidden.
 
-并行加速:有子代理或并行任务工具时,多文件或多个独立维度的工作必须评估并行(按文件 fan-out、独立维度并行、审查与验证准备并行);子代理提示词必须携带本技能纪律要点或指明技能文件路径令其装载;单文件小任务不并行,编排开销大于收益。编排纪律是一波发齐、等齐、亲自汇总,交付物只能是最终报告本身,以"等待子代理返回"结束回合等于没交付。
+**Parallel acceleration.** When subagent or parallel-task tooling is available, multi-file work and independent dimensions must be evaluated for parallelism (fan out by file, run independent dimensions in parallel, prepare review and verification in parallel). Subagent prompts must carry this skill's discipline points or name the skill file path so the subagent loads it. Don't parallelize small single-file tasks — the orchestration overhead exceeds the gain. The orchestration discipline is: dispatch in one wave, wait for all of them, synthesize personally. The deliverable can only be the final report itself; ending a turn with "waiting for subagents to return" is a non-delivery.
 
-Token 经济:定位阶段用结构扫描与精准 grep,不逐行通读无关文件;报告只含发现、修法、证据,不粘贴大段未改动源码;同类问题引用编号不重复展开;复用既有测试夹具。规格随体量伸缩——小体量目标(约 3k 行以内)的报告与核实广度同步收缩,配置与跨文件核实只做直接支撑某条发现的项,自查申报用紧凑单行格式;省 token 不许以漏检为代价,申报必须完整,但完整不等于冗长。取证要批量化:配置、序列化、宏这类证据用一次多模式合一的 grep 或一次批量读取抓齐,同一文件多处行号合并为一次读取,先列"要核实的证据清单"再一波取齐,而不是想到一条查一条。
+**Token economy.** During localization use structural scans and precise greps; don't read irrelevant files line by line. The report contains findings, fixes, and evidence only — don't paste large blocks of unmodified source. Cite the number for a repeated class of problem instead of expanding it again. Reuse existing test fixtures. Scale the spec to the size of the job — for small targets (roughly under 3k lines), shrink the report and the verification breadth in step, verify configuration and cross-file facts only where they directly support a specific finding, and use a compact single-line format for the self-check declaration. Saving tokens must never come at the cost of missed detection: the declaration must be complete, but complete is not the same as long-winded. Batch your evidence gathering: capture configuration, serialization, and macro evidence with a single multi-pattern grep or one bulk read, merge multiple line numbers in the same file into one read, and list "the evidence I need to verify" up front so you can collect it in one wave — rather than looking things up one at a time as they occur to you.
 
-## 八、输出规范
+## 8. Output specification
 
-审查代码按算法与冗余、分配与 0GC、引擎与结构三个维度依次过。每条产出「文件:行号 + 问题(可引用保底清单编号)+ 修法 + 预估收益」,按收益排序,既高耗时又高分配的同源函数排最前;算法类修法必须说明辅助结构如何做到零新增分配。
+Review code across three dimensions in order: algorithms and redundancy, allocation and zero-GC, engine and structure. Each finding produces "file:line + problem (may cite a baseline checklist number) + fix + estimated gain," sorted by gain, with functions that are both time-expensive and allocation-heavy first. Algorithmic fixes must explain how the auxiliary structures achieve zero new allocation.
 
-算法建模单列一节:本质问题 → 当前复杂度 → 候选方案(含你自己建模出的)→ 建议与依据。
+Give algorithmic modeling its own section: essential problem → current complexity → candidate approaches (including ones you modeled yourself) → recommendation and rationale.
 
-修复分三档:确定性收益且改动小的直接做;稳赚清理项次之;结构性重构只给建议与影响面,等确认。静态扫描的结论注明"需真机 Profiler 核对"。
+Sort fixes into three tiers: deterministic gains with small diffs, do them directly; safe cleanups next; structural refactors get only a recommendation and a blast-radius assessment, pending confirmation. Conclusions from static scanning are marked "needs on-device Profiler confirmation."
 
-先全景后动手:「优化 XXX」类任务先交付完整审查(三维度过全、算法建模小节写了、算子探索做足),然后才允许按档动手,禁止边扫边改、拿第一档小赢提前收工。**主产出必须是量级最大的发现**——存在算法或结构级发现(调用链倍数、O(n²) 冗余、级联重建)时,GetComponent 缓存、死代码删除这类第一档条目只能作附录,不得占据报告主体;把 100 倍的问题写成摘要、把 1 倍的修改写成正文,是排版事故更是判断事故。第三档不动手,但分析深度不许打折,乘数、收口点、影响面、验证方案要给全,"待确认"不是浅写的许可证。
+**Panorama before action.** For "optimize XXX" tasks, deliver the complete review first (all three dimensions covered, the algorithmic modeling section written, operator-driven exploration done thoroughly), and only then start making tier-one changes. Scanning and editing simultaneously, or stopping early on a first-tier easy win, is forbidden. **The main deliverable must be the largest-magnitude finding** — when an algorithmic or structural finding exists (call-chain multipliers, O(n²) redundancy, cascading rebuilds), tier-one items like caching GetComponent or deleting dead code may only appear as an appendix and must not occupy the body of the report. Writing the 100× problem into the summary and the 1× change into the body is a layout accident and, more importantly, a judgment accident. Tier three isn't acted on, but the analysis depth must not be discounted: give the full multiplier, the choke point, the blast radius, and the verification plan. "Pending confirmation" is not a license to write shallowly.
 
-验证:修复后复测,对比帧时间、GC Alloc、DrawCall;涉及真机验收的补 PerfDog 口径指标。
+Verification: re-measure after the fix and compare frame time, GC Alloc, and DrawCalls; where on-device acceptance is involved, add the PerfDog metrics.
 
-「已达标确认」小节把发现的正确实践(已缓存、已池化、已事件驱动)列为"保留勿动",防止下一轮优化改回去。列入前先做一致性审计:该模式在本文件与本模块的全部同类调用点都核一遍,只在部分调用点生效的守卫要转为「发现」而不是「已达标」,表扬样板同时放过违规点是审查事故。再分解代价构成——缓存了材质副本≠没有副本、tween 设了自动 Kill≠对象被回收、加了脏检查≠不执行,逐项问"这个措施消除了哪一项代价、还剩哪几项、剩下的算不算问题",答不全就不许写"已达标";引证配置时要读全相关字段,只看一半就会把有代价的判成没代价。
+An **"already meets the bar"** section lists the correct practices you found (already cached, already pooled, already event-driven) as "keep, do not touch," so the next optimization pass doesn't revert them. Before listing one, run a consistency audit: check that pattern across every comparable call site in this file and this module. A guard that only takes effect at some call sites becomes a *finding*, not an "already meets the bar" — praising the exemplar while letting the violation through is a review accident. Then decompose the cost: caching a material copy ≠ having no copy, setting a tween to auto-Kill ≠ the object being collected, adding a dirty check ≠ not executing. For each one, ask "which cost did this measure eliminate, which remain, and do the remaining ones matter." If you can't answer all of that, you may not write "already meets the bar." When citing configuration, read all the relevant fields — reading half of them is how something costly gets classified as free.
 
-"无问题"这类整体断言的核查深度必须与"有发现"的维度一致(含 partial 文件与被调用的自研组件内部),没核到那一层就只写"未核该层"。**未核层声明不是免责条款,而是结论的边界线**:凡某条"已达标 / 无问题"依赖你自己声明未核的那一层,该结论必须降级成条件式或干脆不写;一边诚实列未核层、一边照旧下无条件断言,比不做自查更有害。同理,静态资产里"计数为 0"只能证明这些文件里没有,不能证明运行时场景里没有——运行时实例化进来的子树(按玩家数据加载的装扮、特效、皮肤)、基类或框架在初始化时给已有节点 `AddComponent` 的组件(排序、遮罩、射线、布局这类基础设施最常这么加)都要一并核,核不了就把结论写成"静态 prefab 内无 X"。后一类尤其阴:你扫的节点确实没有该组件,但它一进场就被基类补上,于是基于"没有它"推出的整条结论(批次域、遍历量、重建面积)全部反向。
+The verification depth behind a blanket claim like "no issues" must match the depth used for findings (including partial files and the internals of in-house components being called). If you didn't verify down to that layer, write only "did not verify this layer." **An unverified-layer declaration is not a disclaimer; it is the boundary of your conclusion**: any "already meets the bar" or "no issues" that depends on a layer you declared unverified must be downgraded to a conditional statement or dropped entirely. Honestly listing unverified layers while still issuing unconditional claims elsewhere is worse than doing no self-check at all. Likewise, "count is 0" in static assets proves only that these files don't contain it — it does not prove the runtime scene doesn't. Subtrees instantiated at runtime (cosmetics, effects, and skins loaded from player data) and components a base class or framework `AddComponent`s onto existing nodes during initialization (sorting, masking, raycasting, and layout infrastructure are most often added this way) must be checked too; if you can't check them, write the conclusion as "no X inside the static prefab." The latter is especially insidious: the nodes you scanned genuinely lack the component, but a base class adds it the moment it enters the scene — and every conclusion derived from "it isn't there" (batch domains, iteration counts, rebuild area) inverts.
 
-**"未核"只能用于你确实够不着的层,不能用于你没去读的东西。** 仓内的配置资产、能解出的数据文件、能反查的路径与 guid、有源码的第一方模块都属于能读。判据是:每写一条未核声明,先回答"我尝试过哪种取证手段、卡在哪一步"(源码不在仓内 / 是二进制且无解析依据 / 需运行期才能确定),答不出阻塞点就是没做,去读。写完再回头自查:我有没有在别处对这一层下了无条件断言。引证文件路径前先确认它真的打得开,路径写错却照样给出该文件的详细内容等于捏造证据。
+**"Unverified" may only be used for layers you genuinely cannot reach, never for things you simply didn't read.** Config assets in the repo, data files you can decode, paths and GUIDs you can look up, and first-party modules with available source are all readable. The test is: for every unverified declaration you write, first answer "which evidence-gathering method did I try, and where did it block me" (source not in the repo / binary with no parsing basis / only determinable at runtime). If you can't name the blocker, you didn't do it — go read it. Then look back and self-check: did I issue an unconditional claim about that same layer somewhere else? Before citing a file path, confirm it actually opens; writing a wrong path and then supplying detailed content from "that file" is fabricating evidence.
 
-「正确性红旗」单列一节:审查中顺带发现的正确性隐患必须上报,单独成节不与性能项混排——async 与协程生命周期缺守卫、判空顺序错误、误导性缩进与疑似 bug、异常路径漏资源归还、测试与联调代码混入线上路径(硬编码测试域名或 mock 地址未包 `#if UNITY_EDITOR`)、先反序列化后判错误码的无防护解析、敏感信息进日志。它们不是本技能主责,但视而不见等于放走线上事故;只标注问题与修法,是否顺手修由用户定。
+A **"correctness red flags"** section stands alone: correctness hazards found incidentally during the review must be reported, in their own section, never mixed with performance items — missing guards around async and coroutine lifecycles, null checks in the wrong order, misleading indentation and suspected bugs, resources not returned on exception paths, test and integration code leaking into production paths (hard-coded test domains or mock addresses not wrapped in `#if UNITY_EDITOR`), unguarded parsing that deserializes before checking the error code, sensitive information going into logs. They are not this skill's primary responsibility, but ignoring them means letting a live incident through. Note the problem and the fix only; whether to fix them along the way is the user's call.
 
-清单外发现与自查申报:清单编号引用不了的问题照样必须报,并标注来自哪个思维算子。报告结尾附「自查」段,对照六个算子 × 各覆盖维度,逐项声明"核过且有发现 / 核过无发现 / 未核(说明原因)",让"核过没有"与"根本没看"可区分。
+**Off-checklist findings and the self-check declaration.** Problems that no checklist number covers must still be reported, tagged with which thinking operator produced them. End the report with a "self-check" section that goes through the six operators × each coverage dimension and declares, item by item, "checked with findings / checked, nothing found / not checked (with the reason)" — so that "checked and there's nothing" is distinguishable from "never looked."

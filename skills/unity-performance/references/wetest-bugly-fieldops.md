@@ -1,80 +1,81 @@
-# 真机验收与线上治理:WeTest(PerfDog)+ Bugly/CrashSight
+# On-device acceptance and live-ops remediation: WeTest (PerfDog) + Bugly/CrashSight
 
-开发期 Profiler 只能证明"我机器上没问题"。完整的性能体系是三层:
+The Profiler during development can only prove "there's no problem on my machine." A complete performance system has three layers:
 
 ```
-开发期:Unity Profiler / Memory Profiler          → 归因到函数/资源(见 profiling.md)
-验收期:PerfDog 真机基线 + 云真机低端机矩阵        → 量化达标判定(本文 §1-2)
-线上期:Bugly/CrashSight 崩溃·ANR·OOM + PerfSight 性能大盘 → 真实用户的问题回流(本文 §3-4)
+Development: Unity Profiler / Memory Profiler                        → attribute to functions and assets (see profiling.md)
+Acceptance:  PerfDog on-device baselines + a cloud low-end device matrix → quantified pass/fail (§1–2 below)
+Production:  Bugly/CrashSight crash · ANR · OOM + the PerfSight performance dashboard → real users' problems flowing back (§3–4 below)
 ```
 
-三层互相回流:PerfDog 发现症状 → 回 Profiler 归因;线上 Top 堆栈 → 云真机复现 → 归因 → 修复 → PerfDog 复测。**只做第一层的优化是自嗨。**
+The three layers feed each other: PerfDog surfaces a symptom → go back to the Profiler to attribute it; a top production stack → reproduce on a cloud device → attribute → fix → re-measure on PerfDog. **Optimizing only at the first layer is self-congratulation.**
 
-## §1 PerfDog 指标口径(读报告前必须统一的语言)
+## §1 PerfDog metric definitions (the shared language you must agree on before reading a report)
 
-| 指标 | 精确定义(官方口径) | 怎么用 |
+| Metric | Precise definition (official) | How to use it |
 |------|-------------------|--------|
-| FrameTime | 两帧画面间隔耗时 | 波形比均值重要:均值 33ms 但锯齿状 = 体感卡 |
-| **Jank** | 单帧同时满足:>前三帧平均耗时 2 倍 **且** >83.33ms(两倍电影帧 1000/24×2) | 体感小卡顿计数,报告按 次/10分钟 |
-| **BigJank** | 同上,但 >125ms(三倍电影帧) | 体感严重卡顿,验收重点盯这个 |
-| Stutter(卡顿率) | Jank 累计时长占总时长比 | 横向对比版本/机型 |
-| Avg(FPS)/Var(FPS)/Drop(FPS) | 均值/方差/掉帧次数 | Var 大 = 不稳,比 Avg 低更伤体感 |
-| CPU Usage(App/Total) | 未归一化占用;**Normalized** 按当前频率归一 | 降频严重的手机必看 Normalized,否则"CPU 不高却卡"会误判 |
-| Memory(Android) | **PSS 口径**,与 Java API/meminfo 一致 | 和 Unity Profiler 的托管堆不是一回事:PSS = 托管+Native+图形驱动+so,OOM 看这个 |
-| Memory(iOS) | Footprint/Real Memory | iOS Jetsam 按 Footprint 杀进程 |
-| 电池温度/电流 | 发热与功耗 | 温度爬坡曲线决定 30 分钟后的降频掉帧(热节流,见 profiling.md) |
+| FrameTime | The interval between two displayed frames | The waveform matters more than the mean: a 33 ms mean with a sawtooth shape still *feels* stuttery |
+| **Jank** | A single frame that is both >2× the average of the previous three frames **and** >83.33 ms (two film frames, 1000/24×2) | A count of perceptible small hitches; reports give it as occurrences per 10 minutes |
+| **BigJank** | Same, but >125 ms (three film frames) | Perceptibly severe stutter — this is the one to watch during acceptance |
+| Stutter rate | The cumulative Jank duration as a share of total duration | For comparing across versions and devices |
+| Avg(FPS) / Var(FPS) / Drop(FPS) | Mean / variance / dropped-frame count | High variance = unstable, which hurts the feel more than a low mean |
+| CPU Usage (App/Total) | Non-normalized utilization; **Normalized** is normalized against the current clock | On phones that throttle heavily you must read Normalized, otherwise "CPU isn't high yet it stutters" gets misjudged |
+| Memory (Android) | The **PSS** measure, consistent with the Java API and meminfo | Not the same thing as the Unity Profiler's managed heap: PSS = managed + native + graphics driver + .so. OOM is judged on this |
+| Memory (iOS) | Footprint / Real Memory | iOS Jetsam kills processes by Footprint |
+| Battery temperature / current | Heat and power draw | The temperature ramp determines the throttled frame drops thirty minutes in (thermal throttling — see profiling.md) |
 
-## §2 验收基线与用法纪律
+## §2 Acceptance baselines and usage discipline
 
-**示例基线(30FPS 中重度手游,立项时按品类和机型档校准后固化成表,不要拿来直接用)**:
+**Example baseline (a mid-to-heavy 30 FPS mobile game — calibrate it to your genre and device tiers at project kickoff and freeze it into a table; don't use this one as-is):**
 
-| 指标 | 低端机(如骁龙 680 档) | 中高端 |
+| Metric | Low-end (e.g. the Snapdragon 680 tier) | Mid-to-high-end |
 |------|----------------------|--------|
-| Avg(FPS) | ≥ 27 | ≥ 29(30 帧目标) |
-| BigJank(/10min) | ≤ 5 | ≤ 2 |
-| PSS 峰值 | ≤ 1.2GB(4GB 机) | ≤ 1.8GB |
-| 电池温度 | 30 分钟 ≤ 42℃ | 同左 |
-| 首屏/进战斗加载 | ≤ 25s / ≤ 8s | ≤ 15s / ≤ 5s |
+| Avg(FPS) | ≥ 27 | ≥ 29 (30 FPS target) |
+| BigJank (/10 min) | ≤ 5 | ≤ 2 |
+| PSS peak | ≤ 1.2 GB (on a 4 GB device) | ≤ 1.8 GB |
+| Battery temperature | ≤ 42 °C at 30 minutes | Same |
+| First-screen / enter-combat load | ≤ 25 s / ≤ 8 s | ≤ 15 s / ≤ 5 s |
 
-纪律:
-1. **固定脚本采集**:同机型、同场景路线、同时长(≥10min,含热节流爬坡段),否则版本对比无意义。
-2. **低端机一票否决**:验收矩阵必含目标用户占比高的低端档;高端机数据不能代表大盘。
-3. **每版本跑、趋势入库**:PerfDog 数据导出存档,版本间对比找劣化;有条件接 PerfDog Service/API 进 CI,把基线断言做成发版门禁(与本技能 references/benchmarking.md 的基准防线同思想)。
-4. **症状→归因回流表**:
+Discipline:
 
-| PerfDog 现象 | 大概率原因 | 回哪个参考归因 |
+1. **Capture with a fixed script**: same device, same scene route, same duration (≥10 min, including the thermal ramp), otherwise cross-version comparison is meaningless.
+2. **Low-end devices have veto power**: the acceptance matrix must include the low-end tier that a large share of your users are on; high-end numbers don't represent the population.
+3. **Run it every version and store the trend**: export and archive PerfDog data, and compare across versions to find regressions. Where possible, wire PerfDog Service/API into CI and turn the baseline assertions into a release gate (the same idea as the benchmark guardrails in references/benchmarking.md).
+4. **A symptom → attribution table:**
+
+| PerfDog symptom | Likely cause | Where to attribute it |
 |--------------|-----------|---------------|
-| 周期性 Jank,间隔规律 | GC.Collect | csharp-hotpath.md(分配清零) |
-| 进场景/开界面 BigJank | 同步加载/Instantiate 峰值/Shader 编译 | engine-rendering.md §5(异步加载/InstantiateAsync/预热) |
-| CPU App 高 + 帧率低 | 逻辑热点 | profiling.md 决策树 |
-| GPU Usage 高 + FPS 低 | 渲染瓶颈 | engine-rendering.md §1-2 |
-| PSS 持续爬升不回落 | 资源/托管泄漏 | profiling.md Memory Profiler 双快照 |
-| 前 10 分钟正常后掉帧 + 温度高 | 热节流 | engine-rendering.md §6 画质分级/Adaptive Performance |
+| Periodic Jank at regular intervals | GC.Collect | csharp-hotpath.md (zeroing allocation) |
+| BigJank on entering a scene or opening a view | Synchronous loading / an Instantiate spike / shader compilation | engine-rendering.md §5 (async loading, InstantiateAsync, warm-up) |
+| High CPU App + low frame rate | A logic hotspot | The decision tree in profiling.md |
+| High GPU usage + low FPS | A rendering bottleneck | engine-rendering.md §1–2 |
+| PSS climbing steadily without dropping back | An asset or managed leak | The Memory Profiler two-snapshot method in profiling.md |
+| Fine for the first ten minutes, then frame drops with high temperature | Thermal throttling | engine-rendering.md §6, quality tiers / Adaptive Performance |
 
-WeTest 平台的深度性能分析(源自与 Unity 官方合作的 UPA 能力)可在云真机上给出函数级耗时、GC 分配归因、资源冗余(重复纹理/网格)、Overdraw——相当于"云端 Profiler",本地复现不了的机型专属问题用它。**UPA/Bugly 官方发表的具体优化判据与案例已整编成 [tencent-optimization-playbook.md](tencent-optimization-playbook.md)**(内存三分法、CPU 归因四分法、卡顿 200ms 判据、OOM 五维度),深度报告解读按那份手册执行。
+WeTest's deep performance analysis (derived from the UPA capability built with Unity) can give you function-level timings, GC allocation attribution, asset redundancy (duplicate textures and meshes), and overdraw on cloud devices — effectively a "Profiler in the cloud." Use it for device-specific problems you can't reproduce locally. **The specific optimization criteria and cases published officially by UPA/Bugly have been compiled into [tencent-optimization-playbook.md](tencent-optimization-playbook.md)** (the memory three-way split, the CPU attribution four-way split, the 200 ms stutter criterion, and the five OOM dimensions); read deep reports according to that handbook.
 
-## §3 Bugly / CrashSight:接入要点(Unity)
+## §3 Bugly / CrashSight: integration essentials (Unity)
 
-定位:Bugly(免费,国内)与 CrashSight(同源商业版,多端/主机/出海)同一套治理方法论。能力:Native Crash / C# 异常 / ANR / NativeOOM 监控 / 崩溃现场内存信息(PSS/VSS/VRAM/Footprint)。
+Positioning: Bugly (free, China) and CrashSight (the commercial edition from the same lineage, for multi-platform, console, and overseas titles) share one remediation methodology. Capabilities: native crashes, C# exceptions, ANR, native OOM monitoring, and memory information at the crash site (PSS/VSS/VRAM/Footprint).
 
-**接入三条铁律**:
+**Three hard rules for integration:**
 
-1. **符号表没传 = 上报的是废数据**。il2cpp 的 `libil2cpp.sym.so` 在出包目录 `Temp/StagingArea` 下,**每次出正式包必须归档并上传**(Android so 的 mapping、iOS dSYM 同理);内测包把 Player 设置 IL2CPP Stacktrace Information 调到 "Method Name, File Name and Line Number"(正式包权衡包体与还原精度)。没有符号表,Native 崩溃栈是一串地址,C# 行号还原不出来。
-2. **C# 未捕获异常必须注册上报**(SDK 的 log/exception 回调)。il2cpp 下 C# 异常通常**不闪退**,于是没人管——但逻辑已经坏了(按钮没反应/数据错乱都是它)。治理上把 C# 异常当独立指标看,目标趋零。
-3. **上报打标签**:版本号、渠道、场景 ID、玩法阶段作为自定义 key 上报。没有标签的崩溃只能按堆栈聚合;有标签才能回答"是不是新玩法引起的""是不是特定机型"。
+1. **No symbol files uploaded = the reports are garbage.** IL2CPP's `libil2cpp.sym.so` sits under `Temp/StagingArea` in the build directory, and **every release build must archive and upload it** (the same goes for Android .so mappings and iOS dSYMs). For beta builds, set Player Settings' IL2CPP Stacktrace Information to "Method Name, File Name and Line Number" (for release builds, weigh build size against symbolication precision). Without symbols, a native crash stack is a string of addresses and C# line numbers can't be recovered.
+2. **Uncaught C# exceptions must be registered for reporting** (through the SDK's log/exception callback). Under IL2CPP, C# exceptions usually **don't crash the app**, so nobody deals with them — but the logic is already broken (unresponsive buttons and corrupted data are both this). Treat the C# exception rate as its own metric with a target of zero.
+3. **Tag the reports**: send version, channel, scene ID, and gameplay phase as custom keys. Untagged crashes can only be aggregated by stack; with tags you can answer "was it the new mode?" and "is it a specific device?"
 
-## §4 治理闭环(拿到数据后怎么优化)
+## §4 The remediation loop (what to do once you have data)
 
-**口径先行**:设备崩溃率(受影响设备/联网设备)与次数崩溃率二选一定死,别混用。行业常用门槛:崩溃率 0.1%-0.5% 区间,精品线奔 0.1%;C# 异常率单独设目标。
+**Definitions first**: pick either the device crash rate (affected devices / connected devices) or the occurrence crash rate and stick to it — never mix them. Common industry thresholds: a crash rate in the 0.1%–0.5% range, with premium titles targeting 0.1%; set a separate target for the C# exception rate.
 
-**Top-N 治理法**(每版本固定动作):按堆栈聚合排序,头部 10-20 条通常覆盖 80% 受影响设备;逐条建单、修复、下版本验证消失。分类修法:
+**The top-N method** (a fixed action every version): aggregate and sort by stack — the top 10–20 usually cover 80% of affected devices. File a ticket for each, fix it, and verify it's gone in the next version. Fixes by category:
 
-| 类型 | 特征 | 修法方向 |
+| Type | Signature | Direction of the fix |
 |------|------|---------|
-| Native Crash | so 栈,常见空指针/野指针/第三方 SDK | 符号还原到 C# 行 → 多为跨线程访问 Unity API、Native 插件参数错;插件崩溃圈版本对比 |
-| C# 未捕获异常 | NullReference/IndexOutOfRange 聚合 | 按堆栈修;高频路径加防御 + TryGet 模式(见 csharp-hotpath.md) |
-| **ANR** | 主线程 >5s 无响应(输入)/前台服务 20s/广播 10s | ANR trace 看主线程栈:同步 IO/锁等待/Binder 调用/死循环;主线程只留渲染与轻逻辑,重活走 Job/后台线程(jobs-burst-dots.md) |
-| **OOM** | 低内存机型聚集,崩溃现场 PSS 逼近上限 | 立机型分档内存预算(PSS 口径);资源侧压纹理/卸载(engine-rendering.md §4);响应 `Application.lowMemory` 主动释放缓存池/降质;iOS 盯 Footprint |
-| 线上卡顿上报 | 卡顿栈聚合(SDK 卡顿监控开启后) | 按堆栈圈场景 → PerfDog+云真机复现 → Profiler 归因 |
+| Native crash | An .so stack, commonly a null or dangling pointer or a third-party SDK | Symbolicate down to the C# line → usually cross-thread access to a Unity API or wrong parameters into a native plugin; for plugin crashes, compare versions |
+| Uncaught C# exception | Aggregated NullReference / IndexOutOfRange | Fix by stack; add defenses and the TryGet pattern on high-frequency paths (see csharp-hotpath.md) |
+| **ANR** | The main thread unresponsive to input for >5 s (foreground service 20 s, broadcast 10 s) | Read the main-thread stack in the ANR trace: synchronous IO, lock waits, Binder calls, infinite loops. Keep only rendering and light logic on the main thread and move heavy work to Jobs or background threads (jobs-burst-dots.md) |
+| **OOM** | Clustered on low-memory devices, with PSS at the crash site near the limit | Establish per-tier memory budgets (in PSS terms); on the asset side compress textures and unload (engine-rendering.md §4); respond to `Application.lowMemory` by proactively releasing cache pools and reducing quality; on iOS watch Footprint |
+| Production stutter reports | Aggregated stutter stacks (once SDK stutter monitoring is enabled) | Identify the scene from the stack → reproduce with PerfDog + a cloud device → attribute in the Profiler |
 
-**发布防线**:内测崩溃率达标才准发;发版后 24h/72h 盯新增 Top(配告警阈值);崩溃率、C# 异常率、BigJank 基线三条曲线进版本健康看板。PerfSight(线上性能大盘)补充按机型分布的 FPS/卡顿/内存/温度,圈出重灾机型做专项——低端机专项的立项依据就从这来。
+**Release guardrails**: no release until the beta crash rate passes; watch the new top entries for 24 h and 72 h after release (with alert thresholds); put three curves — crash rate, C# exception rate, and the BigJank baseline — on the release health dashboard. PerfSight (the production performance dashboard) adds FPS, stutter, memory, and temperature distributions by device model, letting you identify the worst-hit devices for dedicated work — which is where the justification for a low-end-device initiative comes from.

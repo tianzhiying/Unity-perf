@@ -1,73 +1,76 @@
-# C# 代码级优化:热路径零 GC
+# C# code-level optimization: zero GC on hot paths
 
-热路径定义:每帧或高频执行的代码——Update/LateUpdate/FixedUpdate、协程循环体、UI 刷新、网络收发包、对象生成销毁高峰。**这些位置的目标是 GC Alloc = 0 B/帧**。非热路径(初始化、低频回调)不必按本文标准苛求,可读性优先。
+Hot path, defined: code that runs every frame or at high frequency — Update/LateUpdate/FixedUpdate, coroutine loop bodies, UI refresh, network send/receive, and object spawn/destroy peaks. **The target in these places is GC Alloc = 0 B/frame.** Non-hot paths (initialization, low-frequency callbacks) needn't be held to this standard; readability comes first there.
 
-## 一、GC 分配源完整清单(逐条识别)
+## 1. Complete inventory of GC allocation sources (identify them one by one)
 
-### 1. 装箱(boxing)
-值类型转 object / 接口引用时发生,最隐蔽的分配源:
+### 1. Boxing
+
+Happens when a value type converts to object or an interface reference — the most insidious allocation source:
 
 ```csharp
-// ✗ 装箱的常见姿势
-object o = 42;                          // 显式
-string s = "hp:" + 10;                  // int 装箱再 ToString
-Debug.Log(someInt);                     // 参数是 object
-enumDict[MyEnum.A] = 1;                 // 老 Mono 运行时 enum 键默认 comparer 装箱
-struct 实例调用未重写的 Equals/GetHashCode; // 走 object 基类装箱
-IEnumerable ie = someList;              // List<T> 转非泛型接口
+// ✗ Common ways to box
+object o = 42;                          // explicit
+string s = "hp:" + 10;                  // int boxed, then ToString
+Debug.Log(someInt);                     // the parameter is object
+enumDict[MyEnum.A] = 1;                 // on old Mono runtimes the default comparer for enum keys boxes
+// a struct instance calling a non-overridden Equals/GetHashCode → boxes through the object base class
+IEnumerable ie = someList;              // List<T> converted to a non-generic interface
 
-// ✓ 修法
-泛型 API / 具体类型;字符串用缓存或 StringBuilder;
-enum 字典键:现代 .NET 4.x/IL2CPP 运行时 EqualityComparer<TEnum>.Default 已无装箱,
-但老项目请自定义 IEqualityComparer<TEnum>(int 强转比较)。
+// ✓ Fixes
+// Generic APIs / concrete types; use a cache or StringBuilder for strings;
+// Enum dictionary keys: on modern .NET 4.x / IL2CPP runtimes EqualityComparer<TEnum>.Default
+// no longer boxes, but on legacy projects supply a custom IEqualityComparer<TEnum>
+// (comparing via an int cast).
 ```
 
-### 2. 闭包与委托
+### 2. Closures and delegates
 
 ```csharp
-// ✗ lambda 捕获局部变量 → 每次调用分配闭包类 + 委托
-button.onClick.AddListener(() => Attack(target));   // 每次 new
-list.Sort((a, b) => a.cost - b.cost);               // 每帧调用则每帧分配
+// ✗ A lambda capturing a local → allocates a closure class + a delegate on every call
+button.onClick.AddListener(() => Attack(target));   // new every time
+list.Sort((a, b) => a.cost - b.cost);               // called per frame means allocated per frame
 
-// ✓ 修法
-static readonly Comparison<Item> s_ByCost = (a, b) => a.cost - b.cost; // 无捕获→缓存一次
-// 需要携带数据时:实现 IComparer<T> 的可复用类实例,数据做字段
-// 订阅/退订不要放热路径;C# 9+ 可用 static lambda 强制编译器拦截意外捕获
+// ✓ Fixes
+static readonly Comparison<Item> s_ByCost = (a, b) => a.cost - b.cost; // no capture → cached once
+// When you need to carry data: a reusable class implementing IComparer<T>, with the data in fields
+// Keep subscribe/unsubscribe off hot paths; C# 9+ static lambdas make the compiler reject accidental capture
 ```
 
-### 3. LINQ 与迭代器
+### 3. LINQ and iterators
 
-热路径**禁用** LINQ(`Where/Select/Any/First/ToList` 全都分配枚举器/委托/结果容器),`yield return` 方法每次调用分配状态机。改 for 循环 + 复用 List。
-`foreach` 本身对 List/数组/Dictionary 等具体类型无分配(struct 枚举器);但对 `IEnumerable<T>`/`IList<T>` **接口引用** foreach 会装箱枚举器 → 热路径参数尽量收具体类型。
+LINQ is **banned** on hot paths (`Where/Select/Any/First/ToList` all allocate enumerators, delegates, or result containers), and a `yield return` method allocates a state machine on every call. Use for loops plus a reused List.
 
-### 4. 字符串
+`foreach` itself allocates nothing over concrete types like List, arrays, and Dictionary (struct enumerators); but over an **interface reference** such as `IEnumerable<T>` / `IList<T>` it boxes the enumerator — so hot-path parameters should take concrete types wherever possible.
+
+### 4. Strings
 
 ```csharp
-// ✗ 每帧: text.text = "Gold: " + gold;  或 $"Gold: {gold}"
-// ✓ 修法(按场景选):
+// ✗ Per frame: text.text = "Gold: " + gold;  or $"Gold: {gold}"
+// ✓ Fixes (pick by situation):
 if (gold != _lastGold) { _lastGold = gold; _sb.Clear(); _sb.Append("Gold: ").Append(gold); label.SetText(_sb); }
-// TMP 专用零分配:label.SetText("Gold: {0}", gold);  // TMP 内置格式化,不产生 string
-// 大量拼接场景可引入 ZString 库(Cysharp,零分配 StringBuilder)
-// 比较用 string.Equals(a, b, StringComparison.Ordinal),避免文化敏感比较的开销
+// TMP-specific zero allocation: label.SetText("Gold: {0}", gold);  // TMP's built-in formatting produces no string
+// For heavy concatenation, adopt the ZString library (Cysharp — an allocation-free StringBuilder)
+// Compare with string.Equals(a, b, StringComparison.Ordinal) to avoid culture-sensitive comparison cost
 ```
 
-### 5. Unity API 的隐藏分配
+### 5. Hidden allocations in Unity APIs
 
-| API | 问题 | 替代 |
+| API | Problem | Replacement |
 |-----|------|------|
-| `Physics.RaycastAll/OverlapSphere` | 每次返回新数组 | `RaycastNonAlloc/OverlapSphereNonAlloc` + 预分配 buffer |
-| `GetComponents<T>()` | 返回新数组 | `GetComponents(List<T>)` 复用列表重载 |
-| `Mesh.vertices/triangles` | 每次访问拷贝整个数组 | `GetVertices(List<Vector3>)` / Advanced Mesh API |
-| `gameObject.tag` / `name` | 每次访问分配字符串 | `CompareTag()`;name 缓存 |
-| `Input.touches` | 分配数组 | `Input.GetTouch(i)` + `touchCount`,或新 Input System |
-| `Animator.SetFloat("Speed",v)` | 每次哈希字符串 | `static readonly int SpeedId = Animator.StringToHash("Speed")` |
-| `material.SetColor("_Color",c)` | 同上 + 材质实例化 | `Shader.PropertyToID` + MaterialPropertyBlock |
-| `Camera.main` | 2020.2 起已内部缓存,但仍有查找语义 | 初始化缓存引用(跨版本安全) |
-| `transform` 链式深访问 | 每级属性调用有开销 | 热路径缓存 `Transform` 引用;批量读写位置用 `Transform.GetPositionAndRotation` / jobs 的 TransformAccessArray |
+| `Physics.RaycastAll` / `OverlapSphere` | Returns a new array each call | `RaycastNonAlloc` / `OverlapSphereNonAlloc` + a pre-allocated buffer |
+| `GetComponents<T>()` | Returns a new array | The `GetComponents(List<T>)` overload that reuses a list |
+| `Mesh.vertices` / `triangles` | Copies the whole array on every access | `GetVertices(List<Vector3>)` / the Advanced Mesh API |
+| `gameObject.tag` / `name` | Allocates a string on every access | `CompareTag()`; cache the name |
+| `Input.touches` | Allocates an array | `Input.GetTouch(i)` + `touchCount`, or the new Input System |
+| `Animator.SetFloat("Speed", v)` | Hashes the string every call | `static readonly int SpeedId = Animator.StringToHash("Speed")` |
+| `material.SetColor("_Color", c)` | Same as above + material instantiation | `Shader.PropertyToID` + MaterialPropertyBlock |
+| `Camera.main` | Internally cached since 2020.2, but still has lookup semantics | Cache the reference at initialization (safe across versions) |
+| Deep chained `transform` access | Each level's property call has cost | Cache the `Transform` reference on hot paths; for bulk position read/write use `Transform.GetPositionAndRotation` or the jobs TransformAccessArray |
 
-### 6. 对象生命周期:池化
+### 6. Object lifecycle: pooling
 
-高频 `Instantiate/Destroy`(子弹、飘字、特效、列表项)= 分配 + Awake/OnDestroy 开销 + GC 压力。用官方 `UnityEngine.Pool`:
+Frequent `Instantiate`/`Destroy` (bullets, floating text, effects, list items) means allocation + Awake/OnDestroy cost + GC pressure. Use the official `UnityEngine.Pool`:
 
 ```csharp
 using UnityEngine.Pool;
@@ -80,57 +83,61 @@ void Awake() => _pool = new ObjectPool<Bullet>(
     actionOnDestroy: b => Destroy(b.gameObject),
     defaultCapacity: 32, maxSize: 256);
 
-// 临时容器也别 new:框架自带静态池,用完必须还
-using (ListPool<Enemy>.Get(out var tmp)) { /* tmp 用完自动归还 */ }
-// 同族:DictionaryPool / HashSetPool / GenericPool;byte[] 等用 System.Buffers.ArrayPool<T>.Shared
+// Don't `new` temporary containers either: the framework ships static pools, and what you get you must return
+using (ListPool<Enemy>.Get(out var tmp)) { /* tmp is returned automatically when done */ }
+// Same family: DictionaryPool / HashSetPool / GenericPool; for byte[] and similar use System.Buffers.ArrayPool<T>.Shared
 ```
 
-池化验收:预热(加载期填充,2022.3.20+ 用批量 `Object.InstantiateAsync` 异步铺,见 engine-rendering.md §5)+ 上限(防峰值撑爆)+ 归还路径全覆盖(漏还=泄漏)。
+Pooling acceptance: warm-up (fill during loading; on 2022.3.20+ use bulk `Object.InstantiateAsync` asynchronously, see engine-rendering.md §5) + a cap (so a peak doesn't blow it up) + full coverage of the return paths (a missed return is a leak).
 
-### 7. 协程与异步
+### 7. Coroutines and async
 
 ```csharp
-// ✗ while(true){ yield return new WaitForSeconds(0.1f); }   // 每轮分配
-// ✓ 缓存: var wait = new WaitForSeconds(0.1f); while(true){ yield return wait; }
-// yield return 0 / new WaitForEndOfFrame() 同理;yield return null 无分配
+// ✗ while(true){ yield return new WaitForSeconds(0.1f); }   // allocates every iteration
+// ✓ Cache it: var wait = new WaitForSeconds(0.1f); while(true){ yield return wait; }
+// The same goes for yield return 0 and new WaitForEndOfFrame(); yield return null allocates nothing
 
-// 前沿方案(择一,别混用):
-// Unity 6+: Awaitable —— 官方池化 async/await,替代协程,支持 Awaitable.NextFrameAsync()、
-//           Awaitable.BackgroundThreadAsync() 切后台线程算重活再切回主线程
-// Unity 2021+ 通用: UniTask(Cysharp)—— 零分配 async/await,PlayerLoop 驱动,生态最成熟
-// 两者都解决了协程的两大痛:每帧枚举器开销 + 无返回值/异常传播
+// Frontier options (pick one, don't mix):
+// Unity 6+: Awaitable — officially pooled async/await replacing coroutines, with
+//           Awaitable.NextFrameAsync() and Awaitable.BackgroundThreadAsync() to move heavy
+//           work to a background thread and return to the main thread
+// Unity 2021+, universal: UniTask (Cysharp) — allocation-free async/await driven by the
+//           PlayerLoop, with the most mature ecosystem
+// Both solve coroutines' two big pains: per-frame enumerator overhead, and the lack of
+// return values and exception propagation
 ```
 
-## 二、结构与数据布局
+## 2. Structure and data layout
 
-- **struct vs class**:小型、短命、成组处理的数据用 struct(免 GC + 缓存友好);≤16B 传值,更大的配 `in` 参数 + `readonly struct`(防御性拷贝消除)。避免可变大 struct 到处拷贝。
-- **Span<T> / stackalloc**:临时小 buffer 用 `Span<byte> tmp = stackalloc byte[64]` 零堆分配;切片解析(网络包/字符串)用 `ReadOnlySpan<char>` + `slice` 替代 Substring。IL2CPP 与新 Mono 均支持。
-- **数组的数组 vs 二维数组**:`T[][]`/一维展开 比 `T[,]` 快(后者走边界检查更慢的路径)。
-- **缓存局部性**:大规模同质数据用 SoA(结构数组拆成多数组)+ 顺序遍历,比对象图随机跳转快一个量级——这正是 ECS 的理论基础,见 jobs-burst-dots.md。
-- **避免热路径异常控制流**:try/catch 本体免费,`throw` 极贵;字典先 `TryGetValue` 不要 catch KeyNotFound。
+- **struct vs class**: use struct for small, short-lived data processed in groups (no GC + cache friendly); pass by value at ≤16 B, and above that use an `in` parameter plus `readonly struct` (which eliminates defensive copies). Avoid copying large mutable structs around.
+- **Span<T> / stackalloc**: for small temporary buffers use `Span<byte> tmp = stackalloc byte[64]` — zero heap allocation. For slicing and parsing (network packets, strings) use `ReadOnlySpan<char>` + `slice` instead of Substring. Both IL2CPP and modern Mono support it.
+- **Jagged vs multidimensional arrays**: `T[][]` or a flattened 1-D array is faster than `T[,]` (the latter goes through a slower bounds-checking path).
+- **Cache locality**: for large volumes of homogeneous data, SoA (splitting a struct array into several arrays) plus sequential iteration is an order of magnitude faster than jumping randomly through an object graph — this is exactly the theoretical basis of ECS; see jobs-burst-dots.md.
+- **Avoid exception-based control flow on hot paths**: try/catch itself is free, but `throw` is extremely expensive; use `TryGetValue` on a dictionary rather than catching KeyNotFound.
 
-## 三、Update 架构
+## 3. Update architecture
 
-数千个 MonoBehaviour 各自 Update 时,引擎→托管的逐个调用开销本身就吃掉数毫秒(与函数体无关)。规模化对象(单位/子弹/buff)改 **Manager 模式**:
+When thousands of MonoBehaviours each have their own Update, the engine→managed per-object call overhead alone eats several milliseconds (regardless of the function body). Move objects that scale (units, bullets, buffs) to the **manager pattern**:
 
 ```csharp
-// 单一 UnitSystem.Update() 里 for 遍历 List<Unit> 调 unit.Tick(dt)
-// 收益:一次跨界调用;可分帧(每帧只处理 1/N);可按距离降频;后续可平移到 Job
+// One UnitSystem.Update() that for-loops over List<Unit> calling unit.Tick(dt)
+// Gains: a single cross-boundary call; can be spread across frames (1/N per frame);
+// can be rate-reduced by distance; and can later be ported to a Job
 ```
 
-配套:看不见的对象停更(`OnBecameInvisible` 或自管理可见性);低优先级逻辑用时间片轮转;`Application.targetFrameRate` 明确设置(移动端默认 30)。
+Companion measures: stop updating invisible objects (`OnBecameInvisible`, or manage visibility yourself); time-slice low-priority logic; set `Application.targetFrameRate` explicitly (mobile defaults to 30).
 
-## 四、GC 策略本身
+## 4. The GC strategy itself
 
-- **控峰值优先于控均值**(腾讯 UPA 口径):Unity 的 Mono/Boehm 内存池只升不降,**峰值就是终身占用**——一次性的集中分配尖峰会永久抬高内存水位。低端机上"均值健康、峰值超标"照样 OOM。
-- **先大后小的分配顺序**(UPA 官方防碎片策略):Mono 池无压缩,小碎片先占坑会把池切碎,后来的大对象装不下只能继续扩容。加载期先把大块(对象池、大数组、常驻缓存)一次性分配到位,再让小分配填缝。
-- **Incremental GC**(Player Settings,现代版本默认开):把单次 Stop-The-World 切成多帧小步,治"尖刺"不治"总量"——分配总量还是要靠上面手段压。
-- 加载屏/结算屏等停顿无感处主动 `GC.Collect()`,把债在用户不敏感时还掉。
-- `GarbageCollector.GCMode = Disabled` 仅限竞速关卡等极端场景,必须配合零分配纪律与恢复点。
+- **Controlling the peak matters more than the mean** (the Tencent UPA framing): Unity's Mono/Boehm memory pool only grows and never shrinks, so **the peak is the lifetime footprint** — a single concentrated allocation spike raises the memory water level permanently. On low-end devices, "healthy mean, over-budget peak" still OOMs.
+- **Allocate large before small** (UPA's official anti-fragmentation strategy): the Mono pool doesn't compact, so small fragments claiming space first shatter the pool, and later large objects can't fit and force further expansion. During loading, allocate the large blocks (object pools, big arrays, resident caches) all at once first, then let small allocations fill the gaps.
+- **Incremental GC** (Player Settings; on by default in modern versions): slices a single stop-the-world pause into small steps across frames. It treats the *spikes*, not the *volume* — total allocation still has to be reduced by the means above.
+- Call `GC.Collect()` deliberately where a pause is imperceptible (loading screens, results screens) to pay the debt when the user isn't sensitive to it.
+- `GarbageCollector.GCMode = Disabled` is only for extreme cases like racing levels, and must be paired with zero-allocation discipline and a restore point.
 
-## 五、IL2CPP 与编译期
+## 5. IL2CPP and compile time
 
-- 移动端发布用 **IL2CPP**(AOT,比 Mono 快且是 iOS 唯一选择);C++ Compiler Configuration 用 Master。
-- **代码裁剪**(Managed Stripping Level=High)减包体加载快,配 `[Preserve]`/link.xml 保反射用到的类型。
-- 密封类(`sealed`)帮助 IL2CPP 去虚拟化;避免热路径接口调用/虚调用(无法内联)。
-- 泛型值类型实参会生成特化代码(快),引用类型共享代码(略慢)——热路径泛型优先值类型约束。
+- Ship mobile with **IL2CPP** (AOT — faster than Mono, and the only choice on iOS); set C++ Compiler Configuration to Master.
+- **Code stripping** (Managed Stripping Level = High) shrinks the build and speeds loading; pair it with `[Preserve]` / link.xml to keep types used via reflection.
+- Sealed classes (`sealed`) help IL2CPP devirtualize; avoid interface and virtual calls on hot paths (they can't be inlined).
+- Generic value-type arguments generate specialized code (fast) while reference types share code (slightly slower) — prefer value-type constraints for hot-path generics.

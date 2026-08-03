@@ -1,91 +1,96 @@
-# 零分配架构模式库(结构性替换,治反弹)
+# Zero-allocation architecture pattern library (structural replacement, cures rebound)
 
-逐点修分配会随新代码反弹;把高频形态固化成下面这些**全项目统一的模式**,新代码自然长在零分配轨道上。
+Fixing allocations point by point rebounds as new code arrives. Solidify the high-frequency shapes into the **project-wide uniform patterns** below, and new code naturally grows on a zero-allocation track.
 
-## §1 池族:统一入口 + 泄漏防护
+## §1 The pool family: one entry point + leak protection
 
-全项目只允许一套池 API(自建静态门面包住各类池),禁止散装 new:
+Only one pool API is permitted project-wide (a hand-built static facade wrapping the various pools); scattered `new` is banned:
 
 ```csharp
 public static class Pools
 {
-    // GameObject 池:UnityEngine.Pool.ObjectPool<T>,加载期用 InstantiateAsync 批量预热
-    // 集合池:ListPool<T>/DictionaryPool<K,V>/HashSetPool<T>(官方,using 归还)
-    // 字节池:ArrayPool<byte>.Shared(网络/IO)
-    // 自定义结构池:环形缓冲(固定容量,覆盖写,免归还——适合帧级临时数据)
+    // GameObject pools: UnityEngine.Pool.ObjectPool<T>, batch-warmed with InstantiateAsync during loading
+    // Collection pools: ListPool<T> / DictionaryPool<K,V> / HashSetPool<T> (official, returned via using)
+    // Byte pools: ArrayPool<byte>.Shared (network / IO)
+    // Custom struct pools: ring buffer (fixed capacity, overwrite, no return needed — suits frame-scoped temporaries)
 }
 ```
 
-铁律(每条都是踩过坑的):
-- **上限必设**:`maxSize` 防峰值把池撑成常驻内存炸弹;超限直接销毁而不是入池。
-- **归还清引用**:Release 回调里把对象的引用字段置 null,否则池扣住旧对象图 = 托管泄漏(Memory Profiler 里表现为"池持有一切")。
-- **泄漏计数**:Debug 构建下统计 Get/Release 差值,场景切换时断言归零——漏还的池对象是最难查的"慢性泄漏"。
-- **预热在加载期**:运行期首次 Get 触发的 new 会打破 0B 承诺;加载屏把预估峰值数量灌满。
+Hard rules (every one of these was learned the hard way):
 
-## §2 三级 Buffer 策略(临时内存的统一答案)
+- **Always set a cap**: `maxSize` prevents a peak from inflating the pool into a resident-memory bomb; past the cap, destroy rather than pool.
+- **Clear references on return**: null out the object's reference fields in the Release callback, or the pool pins the old object graph — a managed leak (it shows up in Memory Profiler as "the pool holds everything").
+- **Leak counting**: in Debug builds track the Get/Release delta and assert it's zero on scene change — unreturned pool objects are the hardest kind of slow leak to find.
+- **Warm up during loading**: a `new` triggered by the first runtime Get breaks the 0 B commitment; fill the pool to the estimated peak on the loading screen.
 
-按大小与生命周期三分,写成全项目 helper,代码里不再出现裸 `new T[]`:
+## §2 The three-tier buffer strategy (the uniform answer for temporary memory)
 
-| 级 | 手段 | 适用 | 注意 |
+Split three ways by size and lifetime, written as a project-wide helper, so bare `new T[]` never appears in code again:
+
+| Tier | Mechanism | Applies to | Watch out |
 |----|------|------|------|
-| 1 | `stackalloc`(Span) | ≤512B、当前栈帧内用完 | 别放循环里反复大额 stackalloc;async 方法用不了 → 同步核心提出去 |
-| 2 | `ArrayPool<T>.Shared` 租还 / 集合池 | KB~MB 级、跨几帧 | 租出的数组长度 ≥ 请求值,用 Span 切到实际长度;finally 必还 |
-| 3 | 预分配常驻 + 复用 | 大且生命周期长(帧缓冲、路径点、网格数据) | 配 double buffer 防读写撕裂(见 §6) |
+| 1 | `stackalloc` (Span) | ≤512 B, consumed within the current stack frame | Don't repeatedly stackalloc large amounts inside a loop; async methods can't use it → hoist the synchronous core out |
+| 2 | `ArrayPool<T>.Shared` rent/return, or a collection pool | KB–MB scale, spanning a few frames | The rented array's length is ≥ what you asked for — slice it to the real length with Span; `finally` must return it |
+| 3 | Pre-allocated resident + reuse | Large and long-lived (frame buffers, path points, mesh data) | Pair with a double buffer to prevent read/write tearing (see §6) |
 
 ```csharp
-// 模板:对外 API 一律收 Span,内部按级选存储
+// Template: public APIs always take a Span; internally pick storage by tier
 public static int ParsePacket(ReadOnlySpan<byte> data, ref PacketBuffer outBuf) { … }
 ```
 
-## §3 零分配事件与回调
+## §3 Allocation-free events and callbacks
 
-C# `event`/`Action` 组播每次 `+=`/`-=` 都分配新委托数组,lambda 捕获再加闭包——事件密集的游戏代码是分配大户。替换模式按场景选:
+C# `event` / `Action` multicast allocates a new delegate array on every `+=` / `-=`, and lambda capture adds a closure on top — event-dense game code is a major allocator. Pick a replacement pattern per situation:
 
 ```csharp
-// A. 接口回调 + 预分配列表(最通用):
+// A. Interface callback + pre-allocated list (most general):
 public interface IDamageListener { void OnDamage(in DamageEvent e); }
-// 订阅方实现接口,总线持有 List<IDamageListener>(池化);struct 事件用 in 传参零拷贝
-// 广播:for 循环直调接口 —— 无委托、无装箱、退订用倒序遍历或延迟移除
+// Subscribers implement the interface; the bus holds a List<IDamageListener> (pooled);
+// struct events pass by `in` for zero copying.
+// Broadcast: a for loop calling the interface directly — no delegates, no boxing;
+// unsubscribe by iterating in reverse or deferring removal.
 
-// B. struct 消息 + 泛型静态通道(类型即路由,查表都省了):
+// B. Struct messages + a generic static channel (the type is the route, so even the lookup disappears):
 public static class Channel<T> where T : struct {
     static readonly List<IChannelListener<T>> listeners = new(64);
     public static void Publish(in T msg) { for (int i = 0; i < listeners.Count; i++) listeners[i].On(in msg); }
 }
 
-// C. 必须用委托时:缓存成字段,一次分配终身复用;
-//    捕获需求改成 (target, state) 显式参数 —— 静态 lambda + 泛型 state 免闭包:
+// C. When a delegate is unavoidable: cache it in a field — allocated once, reused for life.
+//    Turn capture needs into explicit (target, state) parameters — a static lambda plus
+//    a generic state avoids the closure:
 RunDeferred(static (self, dmg) => self.Apply(dmg), this, damage);
 
-// D. 帧同步/重系统:环形命令队列 —— struct 命令写入 ring buffer,消费端 switch 分发,
-//    整条链路零对象;天然可录制回放(帧同步刚需)
+// D. Lockstep / heavy systems: a ring command queue — struct commands written into a ring buffer,
+//    dispatched by a switch on the consuming side; zero objects along the whole chain,
+//    and naturally recordable for replay (a lockstep necessity).
 ```
 
-## §4 字符串体系(0GC 最大的单一来源)
+## §4 The string system (the single largest source of GC)
 
-分层解决,目标:**运行期不产生任何新 string**:
+Solve it in layers, with the goal that **no new string is produced at runtime**:
 
-1. **不变文本**:全部预生成(配置表/本地化表加载期实例化一次)。
-2. **数字文本**:启动期生成 `string[] numberCache = ["0".."9999"]` 一类缓存表(伤害/金币/倒计时直接查表);超范围走 TMP `SetText("{0}", n)` 内置格式化或 `char[]` + `SetCharArray`。
-3. **组合文本**(名字+等级等):模板 + ZString 拼进池化 buffer;UI 侧配脏检查(值没变不重建)。
-4. **日志**:Release 热路径日志必须编译期剔除(`[Conditional("DEBUG")]`),否则字符串插值在 Release 照样分配——`if (log) Log($"{x}")` 不够,插值在判断前就执行。
-5. **字符串比较/键**:热路径 string 键一律 ID 化(启动期 hash/查表转 int);协议字段名禁止运行期字符串匹配。
+1. **Invariant text**: pre-generate all of it (instantiated once at load time from config and localization tables).
+2. **Numeric text**: build a cache table at startup, e.g. `string[] numberCache = ["0".."9999"]` (damage, gold, countdowns look it up directly); values outside that range go through TMP's built-in formatting `SetText("{0}", n)` or `char[]` + `SetCharArray`.
+3. **Composed text** (name + level, and so on): a template plus ZString writing into a pooled buffer, with a dirty check on the UI side (an unchanged value doesn't rebuild).
+4. **Logging**: hot-path logs must be stripped at compile time in Release (`[Conditional("DEBUG")]`); otherwise string interpolation allocates in Release anyway — `if (log) Log($"{x}")` is not enough, because the interpolation runs before the check.
+5. **String comparison and keys**: hot-path string keys are always converted to IDs (hashed or table-mapped to int at startup); runtime string matching on protocol field names is banned.
 
-## §5 序列化与网络包(全 Span 链路)
+## §5 Serialization and network packets (an all-Span pipeline)
 
-- 收包:`ReadOnlySpan<byte>` 切片直读(`BinaryPrimitives.ReadInt32LittleEndian` 族),结构化数据 `MemoryMarshal.Cast/Read` 直接映射 struct——**零拷贝零解析**;发包:`IBufferWriter<byte>`/池化 buffer 直写。
-- 不想手写读写器 → MemoryPack(零编码,见 libraries.md);**热路径禁 JSON/反射式序列化**(每次解析都是分配风暴);配置表用二进制格式加载期一次解入 struct 数组。
-- 粘包缓冲、重发队列全部环形缓冲;`byte[]` 只在池里存在。
+- **Receiving**: read directly from `ReadOnlySpan<byte>` slices (the `BinaryPrimitives.ReadInt32LittleEndian` family), and map structured data straight onto structs with `MemoryMarshal.Cast/Read` — **zero copy, zero parse**. **Sending**: write directly into `IBufferWriter<byte>` or a pooled buffer.
+- Don't want to hand-write the reader/writer → MemoryPack (zero encoding, see libraries.md). **JSON and reflection-based serialization are banned on hot paths** (every parse is an allocation storm). Config tables use a binary format decoded once at load into struct arrays.
+- Packet-reassembly buffers and resend queues are all ring buffers; `byte[]` exists only inside pools.
 
-## §6 帧数据结构(L3 级的骨架)
+## §6 Frame data structures (the skeleton for L3)
 
-- **Double buffer**:上一帧结果读、当前帧写,交换引用零拷贝零分配;解决"边遍历边修改"催生的临时集合。
-- **SoA struct 数组 + 世代 ID**:实体引用用 `(index, generation)` 替代对象引用——免生命周期纠缠(悬空引用变 ID 失效),数据连续可进 Job/Burst(unity-performance 五·二节 L2 布局收益同源)。
-- **NativeArray/NativeList 复用**:与 Job 交界的数据用 Persistent 分配一次,Clear 复用;TempJob 严格 4 帧内 Dispose。
-- **异步**:async 方法只有真正挂起(await 未完成任务)才分配状态机箱——同步完成路径配 `ValueTask`/UniTask 是零分配;规则:热路径 async 必须大概率同步完成,否则改轮询/回调。
+- **Double buffer**: read last frame's results while writing this frame's, then swap references — zero copy, zero allocation. This eliminates the temporary collections spawned by "modifying while iterating."
+- **SoA struct arrays + generation IDs**: replace object references to entities with `(index, generation)` — this avoids lifetime entanglement (a dangling reference becomes an invalid ID) and keeps data contiguous so it can go into Job/Burst (the same source as the L2 layout gains in unity-performance section 5.2).
+- **NativeArray/NativeList reuse**: data at the Job boundary is allocated once as Persistent and reused after Clear; TempJob is strictly disposed within 4 frames.
+- **Async**: an async method allocates its state-machine box only when it genuinely suspends (awaiting an incomplete task) — a synchronously completing path with `ValueTask`/UniTask allocates nothing. The rule: hot-path async must complete synchronously most of the time; otherwise switch to polling or callbacks.
 
-## §7 扫尾:清完自己后还有尖刺
+## §7 Mopping up: spikes that remain after your own code is clean
 
-- **第三方 SDK 分配**:Profiler 圈出后隔离——降调用频率、结果缓存、挪到加载期;选型期就把"热路径零分配"列为 SDK 准入条件。
-- **主动 GC 窗口**:分配已压到极低后,在加载屏/结算/暂停主动 `GC.Collect()` 清账;L3 场景 `GarbageCollector.GCMode = Disabled` 进战斗、出战斗恢复 + 收集,配内存水位监控做保险丝(超水位强制恢复 GC)。
-- **验收**:压测 N 分钟 `GC.CollectionCount(0)` 增量为 0(或仅出现在预期窗口);内存曲线平稳不爬坡。
+- **Third-party SDK allocation**: once the Profiler pins it down, isolate it — reduce call frequency, cache results, move it to load time. Make "zero allocation on hot paths" an SDK admission criterion during selection.
+- **Deliberate GC windows**: once allocation is pushed very low, call `GC.Collect()` deliberately on loading screens, results screens, and pauses to settle the account. For L3 scenarios set `GarbageCollector.GCMode = Disabled` entering combat and restore + collect on exit, with memory water-level monitoring as the fuse (exceeding the level force-restores GC).
+- **Acceptance**: over an N-minute soak the `GC.CollectionCount(0)` delta is 0 (or occurs only in the expected windows); the memory curve stays flat with no upward drift.

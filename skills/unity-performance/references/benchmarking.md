@@ -1,23 +1,23 @@
-# 基准测量方法论:没有数字就没有优化
+# Benchmarking methodology: no numbers, no optimization
 
-微优化的直觉错误率极高:JIT 分层编译、死代码消除、CPU 乱序执行、缓存预热都会让"手写秒表"得出完全错误的结论。本文规定唯一可信的测量方式。
+Intuition about micro-optimization is wrong at an extremely high rate: tiered JIT compilation, dead code elimination, out-of-order execution, and cache warm-up all lead a hand-rolled stopwatch to completely wrong conclusions. This file specifies the only trustworthy way to measure.
 
-## 一、.NET 侧:BenchmarkDotNet(唯一标准)
+## 1. On the .NET side: BenchmarkDotNet (the single standard)
 
 ```csharp
 using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Running;
 
-[MemoryDiagnoser]                 // 必开:输出 Allocated 列(每次调用分配字节)
-[DisassemblyDiagnoser]            // 可选:输出 JIT 生成的汇编,验证内联/向量化是否真发生
+[MemoryDiagnoser]                 // always on: emits the Allocated column (bytes per call)
+[DisassemblyDiagnoser]            // optional: emits the JIT's assembly, to verify inlining/vectorization really happened
 public class ParseBench
 {
     private string _input = "12345,67890,11111";
 
-    [Benchmark(Baseline = true)]  // 基线:被替换的旧实现
+    [Benchmark(Baseline = true)]  // baseline: the old implementation being replaced
     public int Split() { var parts = _input.Split(','); int s = 0; foreach (var p in parts) s += int.Parse(p); return s; }
 
-    [Benchmark]                   // 候选:新实现
+    [Benchmark]                   // candidate: the new implementation
     public int SpanParse()
     {
         int s = 0; ReadOnlySpan<char> rest = _input;
@@ -29,53 +29,54 @@ public class ParseBench
         }
     }
 }
-// Release 配置运行:BenchmarkRunner.Run<ParseBench>();
+// Run in the Release configuration: BenchmarkRunner.Run<ParseBench>();
 ```
 
-读结果的纪律:
-- 看 **Mean + Ratio(相对基线)+ Allocated**,忽略单次绝对值;误差列(StdDev)大于差异本身 → 结论无效。
-- **返回值必须被使用**(return 或 `Consume`),否则死代码消除会把被测代码整个删掉,测出"0.0001ns"的假神话。
-- 参数化用 `[Params(10, 1000, 100000)]`:很多优化只在某个规模区间成立(如 stackalloc 小 buffer 赢、大 buffer 反输)。
-- 装了 DisassemblyDiagnoser 后,验证关键假设:是否内联(callq 消失)、是否向量化(出现 vmovups/vpaddd 等)、边界检查是否消除(无 cmp+jae 对)。
+Discipline for reading the results:
 
-## 二、Unity 侧:Performance Testing 包 + ProfilerMarker
+- Read **Mean + Ratio (relative to baseline) + Allocated**; ignore single absolute values. If the error column (StdDev) exceeds the difference itself, the conclusion is invalid.
+- **The return value must be consumed** (returned or passed to `Consume`), otherwise dead code elimination deletes the code under test entirely and you measure a "0.0001 ns" myth.
+- Parameterize with `[Params(10, 1000, 100000)]`: many optimizations hold only within a size range (stackalloc wins on small buffers and loses on large ones, for instance).
+- With DisassemblyDiagnoser installed, verify the key assumptions: did it inline (the `callq` disappears), did it vectorize (`vmovups` / `vpaddd` and friends appear), were bounds checks eliminated (no `cmp` + `jae` pairs)?
 
-Unity 里跑不了 BenchmarkDotNet,标准替代:
+## 2. On the Unity side: the Performance Testing package + ProfilerMarker
+
+BenchmarkDotNet can't run inside Unity; the standard substitute:
 
 ```csharp
-// com.unity.test-framework.performance 包
+// com.unity.test-framework.performance package
 [Test, Performance]
 public void PathfindBench()
 {
     Measure.Method(() => Pathfinder.Find(map, a, b))
-        .WarmupCount(10)          // 预热:跳过 JIT/首次缓存未命中
+        .WarmupCount(10)          // warm-up: skip JIT and first-time cache misses
         .MeasurementCount(50)
         .IterationsPerMeasurement(100)
-        .GC()                     // 记录每次 GC 分配
+        .GC()                     // record GC allocation per iteration
         .Run();
 }
 ```
 
-- 结论必须来自 **IL2CPP 真机 Player**(编辑器是 Mono + 编辑器开销,数据只能当方向参考);CI 里可作为性能回归门禁(阈值断言)。
-- 快速手测(无包依赖)用 `ProfilerMarker` 包住新旧实现各跑 N 万次,在 Profiler 里对比——精度低于上面,只用于粗筛。
-- Burst 代码基准注意 `CompileSynchronously = true`,否则首轮测的是未优化版本。
+- The conclusion must come from an **IL2CPP on-device Player** (the editor is Mono plus editor overhead — its numbers are directional only). In CI this doubles as a performance-regression gate (threshold assertions).
+- For a quick manual check without the package dependency, wrap the old and new implementations in a `ProfilerMarker`, run each tens of thousands of times, and compare in the Profiler — less precise than the above, use it only for rough screening.
+- When benchmarking Burst code, set `CompileSynchronously = true`, otherwise the first round measures the unoptimized version.
 
-## 三、常见测量陷阱清单
+## 3. Common measurement traps
 
-| 陷阱 | 表现 | 规避 |
+| Trap | Symptom | Avoidance |
 |------|------|------|
-| Debug 配置测性能 | 一切结论作废(无优化+边界检查全开) | Release / IL2CPP Master |
-| 没预热 | 首次含 JIT/缓存冷,新实现被冤枉 | 框架自带 warmup;手测先空跑 |
-| 死代码消除 | 快得离谱(ns 级) | 消费返回值 |
-| 常量折叠 | 输入是编译期常量,被整段预计算 | 输入来自字段/参数,不是字面量 |
-| 测的规模和生产不符 | 小数据赢大数据输(或反之) | [Params] 覆盖真实规模 |
-| 单次运行下结论 | 受调度/降频噪声支配 | 多次取统计量;笔记本插电+高性能电源计划 |
-| 微基准赢、真实场景无感 | 该函数根本不在热点上 | 回到 profiler:先确认占比,再优化 |
+| Measuring in the Debug configuration | Every conclusion is void (no optimization, all bounds checks on) | Release / IL2CPP Master |
+| No warm-up | The first iteration includes JIT and a cold cache, unfairly blaming the new implementation | Frameworks have warm-up built in; when measuring by hand, run it empty first |
+| Dead code elimination | Absurdly fast (nanosecond scale) | Consume the return value |
+| Constant folding | The input is a compile-time constant and the whole thing is precomputed | Take the input from a field or parameter, not a literal |
+| Measuring at a scale that doesn't match production | Wins on small data and loses on large (or vice versa) | Cover the real scale with `[Params]` |
+| Concluding from a single run | Dominated by scheduler and downclocking noise | Take statistics over many runs; on a laptop, plug it in and use the high-performance power plan |
+| Wins in the microbenchmark, imperceptible in the real scene | That function isn't on the hot path at all | Go back to the profiler: confirm its share first, then optimize |
 
-## 四、性能回归防线(把"极致"守住)
+## 4. Performance regression guardrails (holding on to "extreme")
 
-优化完成不是结束——没有防线,三个月后一次顺手重构就还回去了:
+Finishing the optimization isn't the end — without guardrails, one casual refactor three months later gives it all back:
 
-1. 关键热点函数的基准写成**可重复执行的测试**(BenchmarkDotNet 项目 / Unity Performance Test),入库。
-2. CI 定期跑,与基线比较,劣化超阈值(如 15%)报警。
-3. 热点函数头注释标明:「此函数为性能热点,修改需重跑 XxxBench,基线:均值 X ns / 0 B」——给未来的维护者(包括 AI)立警示牌。
+1. Write the benchmark for each critical hot function as a **repeatable test** (a BenchmarkDotNet project / a Unity Performance Test) and commit it.
+2. Run it periodically in CI, compare against the baseline, and alert when regression exceeds a threshold (say 15%).
+3. Put a header comment on the hot function: "This function is a performance hotspot; changes require re-running XxxBench. Baseline: mean X ns / 0 B" — a warning sign for future maintainers (including AI).

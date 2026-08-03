@@ -1,8 +1,8 @@
-# Job System / Burst / ECS:把重计算搬离主线程并 SIMD 化
+# Job System / Burst / ECS: moving heavy computation off the main thread and vectorizing it
 
-适用场景:大量**同质**计算——批量射线/寻路、程序化网格生成、大规模单位模拟、粒子/布料自定义模拟、图像/数据处理。单次小计算不值得 Job 化(调度本身有开销,阈值经验值:主线程耗时 > 0.5ms 且可并行才考虑)。
+Where it applies: large volumes of **homogeneous** computation — batched raycasts and pathfinding, procedural mesh generation, large-scale unit simulation, custom particle and cloth simulation, image and data processing. A single small computation isn't worth turning into a Job (scheduling has its own overhead; rule of thumb: consider it only when the main-thread cost exceeds 0.5 ms and the work is parallelizable).
 
-## 一、C# Job System(多线程,不碰线程原语)
+## 1. C# Job System (multithreading without touching thread primitives)
 
 ```csharp
 using Unity.Jobs;
@@ -15,69 +15,74 @@ struct DistanceJob : IJobParallelFor
 {
     [ReadOnly] public NativeArray<float3> positions;
     public float3 origin;
-    public NativeArray<float> distances;   // 每个 index 只写自己的槽位 → 天然无竞争
+    public NativeArray<float> distances;   // each index writes only its own slot → naturally race-free
 
     public void Execute(int i) => distances[i] = math.distance(positions[i], origin);
 }
 
-// 调度(主线程):
+// Scheduling (main thread):
 var job = new DistanceJob { positions = pos, origin = o, distances = dist };
-JobHandle h = job.Schedule(pos.Length, 64);   // 64 = 每批 item 数
-// …主线程可以先干别的…
-h.Complete();                                  // 需要结果处再等待
+JobHandle h = job.Schedule(pos.Length, 64);   // 64 = items per batch
+// …the main thread can do other work first…
+h.Complete();                                  // wait only where you need the result
 ```
 
-要点:
-- 数据只进 **NativeArray/NativeList 等 Unity.Collections 容器**(非托管内存,可安全跨线程),`Allocator.TempJob`(≤4帧)/`Persistent` 按生命周期选,**用完必须 Dispose**(泄漏会被 Safety 检查报)。
-- `[ReadOnly]` 标注只读数据可让多 Job 并行读;依赖链用 `JobHandle` 串(`job2.Schedule(dep: h1)`),不要 Complete 了再排下一个。
-- **不要当帧立即 Complete**:Schedule 后让它和渲染并行跑,LateUpdate 或下一帧再取结果,才吃到并行收益。
-- Transform 批量操作用 `IJobParallelForTransform` + `TransformAccessArray`。
+Key points:
 
-### 引擎自带的批量 Job API(不用自己写 Job 也能吃并行)
+- Data goes only into **Unity.Collections containers such as NativeArray/NativeList** (unmanaged memory, safe across threads). Choose `Allocator.TempJob` (≤4 frames) or `Persistent` by lifetime, and **you must Dispose when done** (leaks are reported by the safety checks).
+- Marking read-only data `[ReadOnly]` lets multiple Jobs read it in parallel; chain dependencies with `JobHandle` (`job2.Schedule(dep: h1)`) rather than completing one and then scheduling the next.
+- **Don't Complete on the same frame**: after scheduling, let it run in parallel with rendering and collect the result in LateUpdate or the next frame — that's how you actually get the parallel benefit.
+- For bulk Transform operations use `IJobParallelForTransform` + `TransformAccessArray`.
 
-| API | 替代 | 场景 |
+### Engine-supplied batch Job APIs (parallelism without writing a Job yourself)
+
+| API | Replaces | Situation |
 |-----|------|------|
-| `RaycastCommand.ScheduleBatch` | 循环 Physics.Raycast | 每帧几十上百条射线(视野/子弹/落点) |
-| `OverlapSphereCommand` 等(2022.2+) | 循环 Overlap | 批量范围查询 |
-| `NavMeshQuery`(实验) | 同步寻路 | 批量寻路 |
-| Physics 的 Multithreaded solver | — | Project Settings 里直接开 |
+| `RaycastCommand.ScheduleBatch` | A loop of Physics.Raycast | Dozens to hundreds of rays per frame (vision, bullets, landing points) |
+| `OverlapSphereCommand` and friends (2022.2+) | A loop of Overlap calls | Batched range queries |
+| `NavMeshQuery` (experimental) | Synchronous pathfinding | Batched pathfinding |
+| Physics multithreaded solver | — | Turn it on directly in Project Settings |
 
-## 二、Burst 编译器(SIMD + 无 GC 的原生代码)
+## 2. The Burst compiler (SIMD and GC-free native code)
 
-给 Job(或 `[BurstCompile]` 静态方法)启用 Burst:LLVM 把 IL 编成针对目标 CPU 的向量化原生码,数学密集代码常见 **10-100×** 提速,移动端同样生效(ARM NEON)。
+Enable Burst on a Job (or on a `[BurstCompile]` static method): LLVM compiles the IL into vectorized native code targeting the CPU, commonly giving **10–100×** on math-heavy code, and it works on mobile too (ARM NEON).
 
-约束(HPC# 子集):
-- 只能用**非托管类型**:struct、基元、NativeContainer、`Unity.Mathematics` 的 float3/float4x4 等——**不能用**托管对象、class、string、常规数组、装箱、异常 throw(受限)。
-- 数学统一用 `Unity.Mathematics`(`math.xxx`),它按 SIMD 设计,别在 Burst 代码里用 `Mathf`/`Vector3`(能编译但吃不满向量化)。
-- 随机数用 `Unity.Mathematics.Random`(值类型,可复现,每线程一个实例)。
-- 调试:Jobs > Burst > Inspector 看生成汇编;`[BurstCompile(CompileSynchronously = true)]` 保证首次调用就是优化版。
-- 非 Job 也能用:`[BurstCompile]` 静态方法 + 函数指针(`BurstCompiler.CompileFunctionPointer`),适合把单个数学重函数原地提速。
+Constraints (the HPC# subset):
 
-## 三、ECS / DOTS(Entities 1.x)——最大规模时的终极手段
+- Only **unmanaged types**: structs, primitives, NativeContainers, and `Unity.Mathematics` types like float3 and float4x4. **Not allowed**: managed objects, classes, strings, ordinary arrays, boxing, or `throw` (restricted).
+- Use `Unity.Mathematics` (`math.xxx`) uniformly for math — it's designed for SIMD. Don't use `Mathf` / `Vector3` inside Burst code (it compiles, but won't saturate vectorization).
+- Use `Unity.Mathematics.Random` for random numbers (a value type, reproducible, one instance per thread).
+- Debugging: Jobs > Burst > Inspector shows the generated assembly; `[BurstCompile(CompileSynchronously = true)]` guarantees the first call already runs the optimized version.
+- It works outside Jobs too: a `[BurstCompile]` static method plus a function pointer (`BurstCompiler.CompileFunctionPointer`) is a good way to speed up a single math-heavy function in place.
 
-面向数据布局(SoA + Archetype chunk 连续内存)+ 全 Job 化 + Burst,支撑万级以上活动实体(弹幕、RTS 大军、群落模拟)。
+## 3. ECS / DOTS (Entities 1.x) — the ultimate move at maximum scale
 
-采用判断(诚实评估,别为用而用):
-- ✅ 上万同质实体、逻辑规整、团队能接受全新编程模型 → 值得
-- ⚠️ 几百上千实体 → 用上面 Manager + Job + Burst 的"混合模式"通常就够,改造成本低得多
-- ❌ 常规玩法/UI/流程逻辑 → 不要 ECS 化
+Data-oriented layout (SoA + contiguous archetype chunks) + fully Job-ified + Burst, supporting tens of thousands of active entities and up (bullet hell, RTS armies, crowd simulation).
 
-混合模式(最常用的前沿实践):**GameObject 表现层 + ECS/Job 计算层**——逻辑数据放 NativeArray 跑 Burst Job,结果每帧回写少量 Transform/动画参数。配套渲染走 Entities Graphics 或 BatchRendererGroup(见 engine-rendering.md 的 GPU Resident Drawer,同一套底层)。
+Adoption test (assess honestly; don't use it for its own sake):
 
-## 四、主线程调度技巧(不 Job 化时的兜底)
+- ✅ Tens of thousands of homogeneous entities, regular logic, and a team willing to accept a brand-new programming model → worth it
+- ⚠️ Hundreds to a thousand entities → the "hybrid mode" above (Manager + Job + Burst) is usually enough and costs far less to adopt
+- ❌ Ordinary gameplay / UI / flow logic → don't ECS it
 
-- **分帧(time-slicing)**:大任务切片,每帧只跑固定预算:
+**Hybrid mode (the most common frontier practice)**: a GameObject presentation layer plus an ECS/Job computation layer — logic data lives in NativeArrays processed by Burst Jobs, and each frame writes back a small number of Transforms and animation parameters. Pair the rendering with Entities Graphics or BatchRendererGroup (see GPU Resident Drawer in engine-rendering.md — the same underlying system).
+
+## 4. Main-thread scheduling techniques (the fallback when you don't Job-ify)
+
+- **Time slicing**: split a large task and run a fixed budget per frame:
+
 ```csharp
 IEnumerator BuildLevel() {
     var t = Time.realtimeSinceStartupAsDouble;
     foreach (var cell in cells) {
         Place(cell);
-        if (Time.realtimeSinceStartupAsDouble - t > 0.004) {  // 每帧最多 4ms
+        if (Time.realtimeSinceStartupAsDouble - t > 0.004) {  // at most 4 ms per frame
             yield return null;
             t = Time.realtimeSinceStartupAsDouble;
         }
     }
 }
 ```
-- **后台线程**:纯计算(不碰 UnityEngine API)可 `Task.Run` / Unity 6 `Awaitable.BackgroundThreadAsync()` 甩到线程池,算完 `Awaitable.MainThreadAsync()` 切回主线程应用结果。
-- **降频**:非关键系统按 0.1-0.5s 间隔 tick(AI 决策、寻路重算),配合插值表现。
+
+- **Background threads**: pure computation (touching no UnityEngine API) can be thrown onto the thread pool with `Task.Run` or Unity 6's `Awaitable.BackgroundThreadAsync()`, then switched back with `Awaitable.MainThreadAsync()` to apply the result.
+- **Rate reduction**: tick non-critical systems at 0.1–0.5 s intervals (AI decisions, pathfinding recomputation) and interpolate the presentation.

@@ -3,9 +3,10 @@
 A Claude Code plugin for **Unity / C# game client development**: performance
 optimization, zero-GC engineering, and code standards & review.
 
-> **Note on language:** skill *descriptions* are in English (so Claude routes to
-> them correctly), but the skill *content* is written in **Chinese**. The
-> guidance is aimed at Chinese-speaking Unity teams shipping mobile titles.
+Written for teams shipping mobile titles, so the guidance is concrete about the
+things that actually break on device: thermal throttling, IL2CPP and hot-update
+interpreter constraints, PSS budgets on low-end hardware, and the Canvas rebuild
+storms behind most UI stutter.
 
 ## Skills
 

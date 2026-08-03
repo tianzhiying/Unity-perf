@@ -1,57 +1,57 @@
-# 算法效率与空间纪律
+# Algorithmic efficiency and space discipline
 
-原则:**先测量后优化,但选型不欠账**——第一次写就用对数据结构与复杂度,是免费的;写错了再改,是十倍价。冷路径怎么清晰怎么写;本文全部条款针对热路径(帧循环、战斗结算、网络收发、高 QPS 接口、批量数据处理)。
+Principle: **measure before you optimize, but don't take on debt in your choices** — picking the right data structure and complexity the first time is free; fixing a wrong one later costs ten times as much. On cold paths, write whatever is clearest. Every clause in this file targets hot paths (frame loop, combat resolution, network send/receive, high-QPS endpoints, bulk data processing).
 
-## §1 复杂度纪律
+## §1 Complexity discipline
 
-1. **[铁律] 复杂度 × 频率一起算**:O(N) 放进每帧调用就是 O(N×60)/秒;评审看的是"单次复杂度 × 调用频率 × N 上界"三连乘。任何一项不明就问清再合入。
-2. **[铁律] 循环内禁隐藏 O(N)**:`list.Contains`/`Remove(item)`、字符串 `Find`、`table.remove(t,1)`(Lua 头删)、`vector::erase` 中部——这些在循环里就是 O(N²)。修法:换哈希/集合、批量标记后一次 compact、交换尾删(swap-remove,顺序无关时)。
-3. **[铁律] 禁热路径重复计算不变量**:循环内调用结果不变的函数(`GetComponent`、配置查表、`strlen` 式长度)提到循环外;跨帧不变的走缓存 + 脏标记(patterns §1 脏标记)。
-4. **[默认] N 可增长的排序进热路径要交代**:每帧全量排序打回;改增量维护(插入排序对近有序数据 O(N)、桶/基数按键分布、或只维护 Top-K 的堆)。
-5. **[默认] 早退与剪枝显式设计**:找到即 break;空间查询先粗筛(网格/包围盒/距离平方)再精算;距离比较用平方距离,禁热路径 sqrt。
-6. **[默认] 分摊思维**:一次性大代价可以摊(预排序换二分、预建索引换 O(1) 查);摊过去的成本要写在注释里(什么时候重建、谁触发)。
+1. **[HARD RULE] Compute complexity × frequency together**: an O(N) call inside a per-frame path is O(N×60)/second. What a review looks at is the triple product "per-call complexity × call frequency × upper bound of N." If any of the three is unclear, ask before merging.
+2. **[HARD RULE] No hidden O(N) inside loops**: `list.Contains` / `Remove(item)`, string `Find`, `table.remove(t,1)` (Lua head removal), `vector::erase` in the middle — inside a loop these are O(N²). Fixes: switch to a hash/set, mark in bulk then compact once, or swap-remove (when order doesn't matter).
+3. **[HARD RULE] No recomputing invariants on hot paths**: hoist calls whose result doesn't change (`GetComponent`, config table lookups, `strlen`-style length queries) out of the loop; for values invariant across frames, use a cache plus a dirty flag (patterns §1, dirty flag).
+4. **[DEFAULT] Sorting on a hot path with growable N must be justified**: full per-frame sorting is rejected; switch to incremental maintenance (insertion sort is O(N) on nearly-sorted data; bucket/radix by key distribution; or maintain only a top-K heap).
+5. **[DEFAULT] Design early-outs and pruning explicitly**: break as soon as you find it; spatial queries do a coarse pass first (grid / bounding box / squared distance) then the precise computation; compare distances squared — no `sqrt` on hot paths.
+6. **[DEFAULT] Think in amortized terms**: a one-time large cost can be amortized (pre-sort to enable binary search, pre-build an index to enable O(1) lookup); write the amortized cost into a comment (when it's rebuilt, who triggers it).
 
-## §2 数据结构选型表(按访问模式,不按习惯)
+## §2 Data structure selection table (by access pattern, not by habit)
 
-| 访问模式 | 选 | 别选 | 说明 |
+| Access pattern | Choose | Don't choose | Notes |
 |----------|-----|------|------|
-| 顺序遍历为主,增删在尾 | 数组/`List<T>`/`vector`/切片(预分配容量) | 链表 | 缓存连续性碾压一切;链表在现代 CPU 上几乎永远是错的 |
-| 按键查,N 大(>~64) | 哈希表(容量预估) | 线性扫 | 预估容量避免 rehash;热路径禁临时建表 |
-| 按键查,N 小(≤~64)且热 | 排序数组二分,或直接线性扫 | 哈希表 | 小 N 下线性扫比哈希快(无散列成本、缓存友好);拿数据说话 |
-| 键是小范围整数/枚举 | 直接数组下标 | 哈希表 | `costs[(int)ItemType.Weapon]`;最快的哈希是不哈希 |
-| 频繁头尾两端进出 | 环形缓冲/`Deque` | 头部 insert/remove 的数组 | 网络收发缓冲、滑动窗口的标准答案 |
-| 需要排序遍历 + 快速查 | 排序数组 + 二分;写多读少才考虑树 | 每次读时排序 | C# `SortedDictionary`/红黑树常输给"攒批 + 一次排序" |
-| 成员判定(在不在) | 位图/bitset(键可映射小整数)> HashSet | List.Contains | 位图 64 倍空间压缩且可整字批运算 |
-| 优先级取最值 | 二叉堆 | 每次全扫/全排 | 定时器轮、寻路 open list;固定容量数组堆零分配 |
-| 多维空间查询 | 均匀网格(首选)> 四叉树/KD | 两两全比 O(N²) | 游戏对象分布均匀时网格实现简单且缓存好;别一上来写树 |
-| 集合频繁增删 + 遍历 | swap-remove 数组、或"墓碑标记+定期 compact" | 遍历中 remove | 同时解决迭代器失效 |
+| Mostly sequential iteration, insert/remove at the tail | Array / `List<T>` / `vector` / slice (with pre-allocated capacity) | Linked list | Cache contiguity beats everything; on modern CPUs a linked list is almost always wrong |
+| Lookup by key, large N (> ~64) | Hash table (with estimated capacity) | Linear scan | Estimate capacity to avoid rehashing; never build a temporary table on a hot path |
+| Lookup by key, small N (≤ ~64) and hot | Sorted array + binary search, or just a linear scan | Hash table | At small N a linear scan beats hashing (no hash cost, cache-friendly); let the data decide |
+| Key is a small-range integer or enum | Direct array indexing | Hash table | `costs[(int)ItemType.Weapon]`; the fastest hash is no hash |
+| Frequent insertion/removal at both ends | Ring buffer / `Deque` | Array with head insert/remove | The standard answer for network buffers and sliding windows |
+| Need sorted iteration + fast lookup | Sorted array + binary search; consider a tree only when writes greatly outnumber reads | Sorting on every read | C# `SortedDictionary` / red-black trees often lose to "batch up, then sort once" |
+| Membership testing (is it in there) | Bitmap / bitset (when keys map to small integers) > HashSet | List.Contains | A bitmap compresses space 64× and supports word-at-a-time batch operations |
+| Priority extraction | Binary heap | Full scan or full sort each time | Timer wheels, pathfinding open lists; a fixed-capacity array heap allocates nothing |
+| Multidimensional spatial queries | Uniform grid (first choice) > quadtree / KD-tree | All-pairs O(N²) | When game objects are evenly distributed a grid is simpler and more cache-friendly; don't start with a tree |
+| Frequent insertion/removal + iteration | Swap-remove array, or "tombstone marking + periodic compaction" | Removing during iteration | Also solves iterator invalidation |
 
-**[铁律] 容量可预估的容器必须预分配**(`new List<T>(cap)`、`make([]T,0,cap)`、`reserve(cap)`、Java `new ArrayList<>(cap)`、Lua 复用 table)。增长翻倍导致的搬迁与旧数组垃圾,是各语言共同的隐藏大头。
+**[HARD RULE] Containers with predictable capacity must be pre-allocated** (`new List<T>(cap)`, `make([]T,0,cap)`, `reserve(cap)`, Java `new ArrayList<>(cap)`, reusing a Lua table). The relocation and garbage arrays produced by doubling growth are a hidden major cost common to every language.
 
-## §3 空间纪律(极致空间 = 按预算花)
+## §3 Space discipline (extreme space efficiency = spending to a budget)
 
-1. **[铁律] 常驻大块内存要有预算表**:池、缓存、预分配 buffer 各归谁、上限多少、超限策略(LRU 淘汰/拒绝/报警)写清;"池化过度把 GC 压力换成常驻爆炸"是真实风险(csharp-zero-gc §四.4)。
-2. **[默认] 字段按大小排列压 padding**(C#/C++ 结构体):8 字节对齐场景把 double/引用放前、bool/byte 收尾聚拢;高频结构体 `sizeof` 写进注释,改字段要重看。数组化的结构体(万级+)这一条能省出整条缓存线。
-3. **[默认] 枚举/标志压位**:一组 bool 用 `[Flags]` 枚举/位域/bitset;状态字段用最小够用类型(short/byte),但**单个局部变量不必抠**——空间纪律作用于"被复制 N 份的结构"与"常驻集合",不作用于栈上临时。
-4. **[默认] 共享不可变,外置可变**(享元):配置数据全局一份只读引用,实例只存差异;字符串大量重复时上 intern/字符串表(协议字段名、事件名尤其如此)。
-5. **[默认] 稀疏数据用稀疏结构**:一万格地图只有几十个实体,用 `Dictionary<coord, entity>` 不开二维数组;反之密集数据禁用字典装数组的事。
-6. **序列化与传输**:热协议禁 JSON(体积+分配双输);用二进制(MemoryPack/proto/自研 Span 读写器);字段用变长整数;版本兼容靠新增字段不改旧字段语义。
+1. **[HARD RULE] Large resident memory needs a budget table**: for pools, caches, and pre-allocated buffers, write down who owns each, what the cap is, and the over-limit policy (LRU eviction / rejection / alerting). "Over-pooling trades GC pressure for a resident-memory explosion" is a real risk (csharp-zero-gc §4.4).
+2. **[DEFAULT] Order fields by size to compress padding** (C#/C++ structs): under 8-byte alignment put doubles and references first and cluster bools/bytes at the end; write the `sizeof` of hot structs into a comment and re-check it when fields change. For structs held in arrays (tens of thousands+), this alone can save an entire cache line.
+3. **[DEFAULT] Pack enums and flags into bits**: a group of bools becomes a `[Flags]` enum / bitfield / bitset; state fields use the smallest sufficient type (short/byte) — but **don't micro-optimize a single local**. Space discipline applies to "structs copied N times" and "resident collections," not to stack temporaries.
+4. **[DEFAULT] Share the immutable, externalize the mutable** (flyweight): config data lives once globally as a read-only reference, and instances hold only the differences; when strings repeat heavily, use interning or a string table (protocol field names and event names especially).
+5. **[DEFAULT] Sparse data uses sparse structures**: a 10,000-cell map with a few dozen entities uses `Dictionary<coord, entity>`, not a 2-D array. Conversely, never use a dictionary to hold what is really an array of dense data.
+6. **Serialization and transport**: no JSON on hot protocols (it loses on both size and allocation); use binary (MemoryPack / proto / a hand-rolled Span reader-writer); use varints for fields; maintain version compatibility by adding fields, never by changing the meaning of old ones.
 
-## §4 缓存友好与数据布局(压榨的最后一档)
+## §4 Cache friendliness and data layout (the last notch of squeezing)
 
-判据:**性能来自"顺序访问连续内存",不来自"更聪明的单点算法"**。N 千级以上的逐帧批处理才需要这一档;到这一档时:
+The test: **performance comes from "sequential access over contiguous memory," not from "a cleverer single-point algorithm."** You only need this notch for per-frame batch processing of thousands of items or more. When you get here:
 
-- **SoA 替代 AoS**:逐帧只碰位置就把位置单独成数组,别拖着整个 128B 的实体结构体污染缓存。
-- **热冷分离**:每帧读的字段(pos/vel/flags)与偶尔读的(名字、描述、回调)拆成两个结构,索引关联。
-- **分支去除**:热循环内的 if 按条件预分桶(活/死对象分列表),或用无分支算术;虚调用在百万次循环里改具体类型分派(patterns §3 热路径豁免)。
-- 更深入(SIMD、false sharing、预取、Burst/Jobs)→ 交给 **unity-performance** 技能,本规范只要求:达到这一档前,先把 §1-§3 做干净——90% 的"算法慢"死于错误容器与循环内分配,不死于没上 SIMD。
+- **SoA instead of AoS**: if a per-frame pass only touches position, put positions in their own array — don't drag a 128-byte entity struct through the cache.
+- **Hot/cold separation**: split the fields read every frame (pos/vel/flags) from the occasionally read ones (name, description, callbacks) into two structs linked by index.
+- **Branch elimination**: pre-bucket the `if` inside a hot loop by condition (separate lists for alive and dead objects), or use branchless arithmetic; in million-iteration loops, replace virtual dispatch with concrete-type dispatch (patterns §3, hot-path exemption).
+- Going deeper (SIMD, false sharing, prefetching, Burst/Jobs) → hand off to the **unity-performance** skill. This standard requires only that §1–§3 are clean before you reach this notch — 90% of "slow algorithms" die from the wrong container and allocation inside a loop, not from a lack of SIMD.
 
-## §5 各语言容器成本速查(热路径避雷)
+## §5 Container cost quick reference per language (hot-path landmines)
 
-| 语言 | 便宜 | 贵(热路径慎用/禁用) |
+| Language | Cheap | Expensive (use with care or not at all on hot paths) |
 |------|------|---------------------|
-| C# | 数组、`List<T>` 预分配、`Span<T>`、struct 枚举器 | LINQ 链、`foreach` 接口集合(枚举器装箱)、`Dictionary` 临时建、字符串拼接 |
-| Go | 切片预分配、数组、值遍历 | `map` 频繁增删(无 shrink)、`append` 无 cap、接口装箱逃逸、`fmt.Sprintf` |
-| C++ | `vector` reserve、`array`、`string_view`、`span` | `std::map`/`list`(节点散布)、`unordered_map` 默认散列热路径、`shared_ptr` 拷贝(原子引用计数)、临时 `std::string` |
-| Java | 原始类型数组、预分配 `ArrayList` | 自动装箱集合(`List<Integer>`)、Stream 链、`HashMap` 频繁扩容、字符串 `+` 循环 |
-| Lua | 复用 table、数组部分连续下标、`table.concat` | 帧内新建 table/闭包、字符串 `..` 循环、`pairs` 于数组(用 `ipairs`/数值 for)、`table.insert(t,1,v)` |
+| C# | Arrays, pre-allocated `List<T>`, `Span<T>`, struct enumerators | LINQ chains, `foreach` over an interface-typed collection (enumerator boxing), building a temporary `Dictionary`, string concatenation |
+| Go | Pre-allocated slices, arrays, iteration by value | Frequent `map` insert/delete (no shrink), `append` without cap, interface boxing that escapes, `fmt.Sprintf` |
+| C++ | `vector` with reserve, `array`, `string_view`, `span` | `std::map` / `list` (scattered nodes), `unordered_map` with the default hash on hot paths, `shared_ptr` copies (atomic refcount), temporary `std::string` |
+| Java | Primitive arrays, pre-allocated `ArrayList` | Autoboxing collections (`List<Integer>`), Stream chains, `HashMap` resizing frequently, string `+` in a loop |
+| Lua | Reused tables, contiguous indices in the array part, `table.concat` | Creating tables/closures within a frame, string `..` in a loop, `pairs` over an array (use `ipairs` or a numeric for), `table.insert(t,1,v)` |

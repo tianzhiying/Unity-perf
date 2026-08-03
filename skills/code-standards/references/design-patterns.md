@@ -1,63 +1,63 @@
-# 设计模式:选用判据与反模式
+# Design patterns: selection criteria and anti-patterns
 
-铁律先行:**模式解决已经出现的问题,不为"显得专业"而上**。每引入一个模式都在增加间接层——间接层的成本(可读性、跳转次数、热路径虚调用)必须小于它消除的重复/耦合。判据不成立就写最直白的代码。
+The hard rule comes first: **a pattern solves a problem that has already appeared; it is not adopted to look professional.** Every pattern you introduce adds a layer of indirection, and the cost of that indirection (readability, number of jumps, virtual dispatch on hot paths) must be smaller than the duplication or coupling it removes. When the criteria don't hold, write the most direct code.
 
-## §1 高频场景 → 模式选型
+## §1 Common situations → pattern selection
 
-### 分支膨胀(switch/if 按类型分派)
+### Branch explosion (switch/if dispatching on type)
 
-递进选型,能停在前面就停:
+Escalate in order and stop as early as you can:
 
-1. **数据驱动(查表)**:分支间只差数值/配置 → 表(配置文件/字典/数组)+ 一套通用逻辑。游戏开发第一选择:新增一种道具/Buff/关卡不该改代码。
-2. **策略模式**:分支间行为逻辑真的不同 → 接口 + 每分支一个实现,注册进映射表。热路径注意:C# 接口调用可能装箱/虚调用,数量固定且性能敏感时用 `switch` + 密封类型或枚举分派反而正确。
-3. **状态模式**:分支由"当前所处阶段"决定且有转移规则 → 显式状态机。**[默认] 游戏对象行为(AI、连招、UI 流程、网络会话)一律显式状态机**,禁一堆 `isXxx` 布尔互相打架——三个以上相关布尔 = 隐藏状态机,显式化。状态机的状态实例应无成员数据或池化复用,禁每次转移 new(见 0GC)。
+1. **Data-driven (lookup table)**: the branches differ only in values or configuration → a table (config file / dictionary / array) plus one piece of generic logic. This is the first choice in game development: adding a new item, buff, or level should not require changing code.
+2. **Strategy pattern**: the branches genuinely differ in behavior → an interface with one implementation per branch, registered into a map. Watch out on hot paths: C# interface calls may box or dispatch virtually, so when the set is fixed and performance-sensitive, a `switch` over sealed types or an enum is actually the right answer.
+3. **State pattern**: the branch is determined by "which phase we are in" and there are transition rules → an explicit state machine. **[DEFAULT] Game object behavior (AI, combos, UI flows, network sessions) always uses an explicit state machine**, never a pile of `isXxx` booleans fighting each other — three or more related booleans *is* a hidden state machine, so make it explicit. State instances should hold no member data or be pooled and reused; never `new` on every transition (see zero-GC).
 
-### 对象创建
+### Object creation
 
-| 场景 | 模式 | 纪律 |
+| Situation | Pattern | Discipline |
 |------|------|------|
-| 高频创建/销毁(子弹、特效、消息、请求上下文) | **对象池** | 游戏客户端与高 QPS 服务器的默认;池必须有上限与泄漏检测;C# 池族统一入口见 csharp-zero-gc patterns §1 |
-| 创建过程复杂(多步、依赖解析、按配置装配) | **工厂/Builder** | 只在创建逻辑本身值得封装时用;`new Player()` 包一层 `PlayerFactory.Create()` 什么都没干的,删掉 |
-| 大量相似只读对象(配置行、图集帧) | **享元** | 共享不可变部分,可变部分外置;本质是空间优化,见 algorithm §3 |
-| 可选参数很多的构造 | **Builder 或命名参数** | C#/Java 参数 ≥5 或有互斥组时 Builder;产出对象必须不可变(时序耦合消灭,见 cohesion §2.6) |
+| High-frequency creation/destruction (bullets, effects, messages, request contexts) | **Object pool** | The default for game clients and high-QPS servers; pools must have a cap and leak detection; for the unified C# pool-family entry point see csharp-zero-gc patterns §1 |
+| Complex creation (multi-step, dependency resolution, assembly from config) | **Factory / Builder** | Only when the creation logic itself is worth encapsulating; a `PlayerFactory.Create()` that merely wraps `new Player()` and does nothing else should be deleted |
+| Many similar read-only objects (config rows, atlas frames) | **Flyweight** | Share the immutable part, externalize the mutable part; fundamentally a space optimization, see algorithm §3 |
+| Constructors with many optional parameters | **Builder or named arguments** | In C#/Java use a Builder at ≥5 parameters or when there are mutually exclusive groups; the produced object must be immutable (eliminating temporal coupling, see cohesion §2.6) |
 
-### 模块协作
+### Module collaboration
 
-| 场景 | 模式 | 纪律 |
+| Situation | Pattern | Discipline |
 |------|------|------|
-| 下层通知上层、一对多广播 | **观察者/事件** | 只发"事实"不发"指令"(cohesion §3);注册必配注销(生命周期绑定,Unity 在 OnDisable/OnDestroy 成对处理);C# 热路径用零分配事件总线 |
-| 请求需要排队/撤销/重放/录像 | **命令模式** | 帧同步输入、编辑器 undo 的标准答案;命令对象池化,禁每帧 new |
-| 包裹第三方/引擎/旧接口 | **适配器/防腐层** | 见 cohesion §4.5;接口按"我需要什么"定义,不按"它提供什么" |
-| 给对象叠加能力(Buff、装备词条) | **装饰器或组合式数据** | 游戏里优先"数据叠加"(修正值列表求和)而非"对象套娃"——套娃层数不可控且难序列化 |
-| 算法骨架固定、步骤可变 | **模板方法或委托注入** | 优先传函数/委托(组合),继承版模板方法层级 ≤2 |
-| 复杂子系统收口 | **门面** | 对外一个窄接口,对内自由;门面禁变成"什么都转发的上帝壳" |
+| Lower notifies upper, one-to-many broadcast | **Observer / events** | Publish *facts*, never *commands* (cohesion §3); every registration needs a matching unregistration (bound to the lifecycle; in Unity, pair it in OnDisable/OnDestroy); on C# hot paths use an allocation-free event bus |
+| Requests need queueing / undo / replay / recording | **Command pattern** | The standard answer for lockstep input and editor undo; pool the command objects, never `new` per frame |
+| Wrapping a third party / the engine / a legacy interface | **Adapter / anti-corruption layer** | See cohesion §4.5; define the interface by "what I need," not by "what it offers" |
+| Layering capabilities onto an object (buffs, equipment affixes) | **Decorator, or composed data** | In games, prefer "additive data" (summing a list of modifiers) over "nested objects" — nesting depth is uncontrollable and hard to serialize |
+| Fixed algorithm skeleton with variable steps | **Template method or delegate injection** | Prefer passing a function/delegate (composition); if you use the inheritance form, keep the hierarchy ≤2 deep |
+| Funneling a complex subsystem | **Facade** | One narrow interface outward, freedom inward; a facade must not become a god-shell that forwards everything |
 
-### 架构级(游戏方向)
+### Architecture level (game-oriented)
 
-- **组件模式(Composition over Inheritance)**:实体能力用组件拼装,不用继承树。Unity 天然如此;自研框架照此设计。继承树深 ≥3 且横向能力交叉(FlyingSwimmingEnemy 问题)= 立刻改组合。
-- **ECS/DoD**:实体数量大(千级+)且逐帧批处理 → 数据面向数组布局(SoA),逻辑变 System 扫数组。判据与内存布局收益见 algorithm §4 与 unity-performance 的 jobs-burst-dots。
-- **MVC/MVP/MVVM(UI)**:View 只做显示与输入转发,逻辑在 Presenter/Model,Model 不认识 View(依赖方向铁律)。判据:砍掉 UI 框架,业务测试还能跑,才算分对了。
-- **脏标记(Dirty Flag)**:昂贵派生数据(包围盒、排序列表、UI 布局)只在源数据变化后、真正被读取时重算。UI 刷新的标准答案:**数据变 → 置脏 → 每帧末统一刷**,禁"每次赋值立刻刷新"。
+- **Component pattern (composition over inheritance)**: assemble entity capabilities from components rather than an inheritance tree. Unity works this way natively; design in-house frameworks the same. An inheritance tree ≥3 deep with cross-cutting capabilities (the FlyingSwimmingEnemy problem) means switch to composition immediately.
+- **ECS / DoD**: large entity counts (thousands+) with per-frame batch processing → lay data out in arrays (SoA) and turn logic into Systems that scan arrays. For the criteria and the memory-layout payoff see algorithm §4 and unity-performance's jobs-burst-dots.
+- **MVC / MVP / MVVM (UI)**: the View only displays and forwards input, logic lives in the Presenter/Model, and the Model knows nothing of the View (the dependency-direction hard rule). The test: if you strip out the UI framework and the business tests still run, the split is correct.
+- **Dirty flag**: expensive derived data (bounding boxes, sorted lists, UI layout) is recomputed only after the source changes *and* when it is actually read. The standard answer for UI refresh is **data changes → mark dirty → flush once at the end of the frame**; refreshing immediately on every assignment is banned.
 
-## §2 反模式(评审直接点名)
+## §2 Anti-patterns (name them directly in review)
 
-| 反模式 | 症状 | 修 |
+| Anti-pattern | Symptom | Fix |
 |--------|------|-----|
-| **单例泛滥** | `XxxManager.Instance` 满天飞;不可测、初始化顺序地狱、隐藏依赖 | 依赖注入/组合根统一装配;真正全局唯一的(日志、时钟)收口到少数几个,并以接口注入方便测试替换 |
-| **上帝类** | 几千行 `GameManager` 什么都管 | cohesion §4.4 组件化拆分 |
-| **贫血模型 + Util 横行** | 数据类全裸 public,逻辑散在各处 Util 里操作它 | 把只操作该数据的逻辑吸回类型本身;跨类型的流程留在 Service/System |
-| **过度抽象** | 一个实现的接口、一层只转发的包装、"以后可能用到"的扩展点 | YAGNI:删到第二个实现出现那天再抽象;评审问"这个接口现在有几个实现"是合法问题 |
-| **继承复用** | 为了少写字段而继承,`protected` 字段被子类乱改 | 组合替换;继承只用于真 is-a 且满足里氏替换(子类不许弱化父类承诺/抛新异常/空实现父方法) |
-| **事件驱动意大利面** | 用事件发指令,控制流没人能追 | 指令改直调,事件只保留事实广播(cohesion §3) |
-| **配置万能开关** | if(config.useNewLogic) 分叉长期共存 | 开关带到期日;灰度完成即删旧分支,双分支超过一个版本周期打回 |
-| **DTO 层层转换** | 同一份数据 Proto→DO→VO 抄三遍字段 | 层间语义相同就直传;真需要隔离时用防腐层一次转换,禁逐层手抄 |
+| **Singleton plague** | `XxxManager.Instance` everywhere; untestable, initialization-order hell, hidden dependencies | Dependency injection / uniform assembly at a composition root; genuinely global things (logging, clock) are funneled down to a small number and injected as interfaces so tests can substitute them |
+| **God class** | A several-thousand-line `GameManager` that handles everything | Componentize per cohesion §4.4 |
+| **Anemic model + Util everywhere** | Data classes are bare public fields, and the logic that manipulates them is scattered across Util classes | Pull logic that only operates on that data back into the type itself; cross-type flows stay in a Service/System |
+| **Over-abstraction** | An interface with one implementation, a wrapper layer that only forwards, extension points "we might need someday" | YAGNI: delete it and abstract on the day the second implementation appears. "How many implementations does this interface have right now?" is a legitimate review question |
+| **Inheritance for reuse** | Inheriting to avoid rewriting fields; `protected` fields mutated arbitrarily by subclasses | Replace with composition; use inheritance only for a true is-a relationship satisfying Liskov substitution (a subclass may not weaken the base's promises, throw new exceptions, or empty-implement base methods) |
+| **Event-driven spaghetti** | Events used to issue commands; nobody can follow the control flow | Convert commands to direct calls; keep events for broadcasting facts only (cohesion §3) |
+| **Omnipotent config switches** | `if(config.useNewLogic)` forks coexisting indefinitely | Switches carry an expiry date; delete the old branch as soon as the rollout completes. Two branches surviving more than one release cycle is rejected |
+| **DTO conversion layers** | The same data copied field-by-field three times through Proto→DO→VO | When the semantics are the same across layers, pass it straight through; where isolation is genuinely needed, convert once in an anti-corruption layer — no hand-copying layer by layer |
 
-## §3 SOLID 落地口径(一句话判据版)
+## §3 SOLID in practice (one-line criteria)
 
-- **S**:见 cohesion §1——变化原因唯一。
-- **O**:新增一种"同类东西"(新技能/新道具/新指令)不改既有代码——用注册表/数据驱动达成,不是靠继承开洞。
-- **L**:子类可无感替换父类;违规信号 = 子类空实现、抛 NotSupported、调用方 `is`/`instanceof` 分型。
-- **I**:接口按调用方需要切窄;一个接口 10+ 方法且实现者大量空实现 = 拆。
-- **D**:业务依赖抽象,抽象定义在使用方一侧;具体实现装配在组合根。
+- **S**: see cohesion §1 — exactly one reason to change.
+- **O**: adding another "thing of the same kind" (a new skill, item, or command) doesn't change existing code — achieved with a registry or data-driven design, not by punching holes through inheritance.
+- **L**: subclasses substitute for the base class invisibly; violation signals are empty subclass implementations, throwing NotSupported, and callers branching on `is` / `instanceof`.
+- **I**: interfaces are narrowed to what the caller needs; an interface with 10+ methods where implementers leave most of them empty should be split.
+- **D**: business logic depends on abstractions, the abstraction is defined on the consumer's side, and concrete implementations are assembled at the composition root.
 
-**热路径豁免**:抽象有运行时代价(虚调用、装箱、缓存不友好)。帧循环内层的 SOLID 让位于数据布局与直接调用——把抽象边界画在帧外(系统装配期),帧内跑扁平数据与具体类型。这不是违反规范,这**是**规范(见 algorithm §4、unity-performance 的 L2/L3 阶梯)。
+**Hot-path exemption**: abstraction has a runtime cost (virtual dispatch, boxing, cache unfriendliness). In the inner frame loop, SOLID yields to data layout and direct calls — draw the abstraction boundary outside the frame (at system assembly time) and run flat data with concrete types inside it. This is not a violation of the standard; it **is** the standard (see algorithm §4 and the L2/L3 rungs in unity-performance).

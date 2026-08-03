@@ -1,71 +1,72 @@
-# UGUI / TextMeshPro 专项优化
+# UGUI / TextMeshPro specific optimization
 
-UI 卡顿的根源几乎只有一个:**Canvas 重建(rebuild)**。任何一个 Graphic 变脏(位置/尺寸/颜色/文本/enable 变化),它所在的整个 Canvas 就要重新合并网格。Profiler 里的铁证:`Canvas.SendWillRenderCanvases`(布局+顶点重建)和 `Canvas.BuildBatch`(合批)耗时高。
+UI stutter has essentially one root cause: **Canvas rebuilds.** When any Graphic goes dirty (position, size, color, text, or enabled state changes), the entire Canvas it belongs to must re-merge its mesh. The smoking gun in the Profiler: high cost in `Canvas.SendWillRenderCanvases` (layout + vertex rebuild) and `Canvas.BuildBatch` (batching).
 
-## 一、Canvas 拆分(第一原则)
+## 1. Canvas splitting (the first principle)
 
-**按"变化频率"拆 Canvas,把动的和静的隔离**:
+**Split Canvases by rate of change, isolating the moving from the static:**
 
 ```
-HUD Canvas(静态框架:底图、边框 — 几乎不变)
-├─ 子 Canvas:血条/蓝条(每帧变)
-├─ 子 Canvas:飘字/伤害数字(高频生灭)
-└─ 子 Canvas:小地图(定频变)
+HUD Canvas (static frame: backdrop, borders — almost never changes)
+├─ Child Canvas: health/mana bars (change every frame)
+├─ Child Canvas: floating text / damage numbers (created and destroyed frequently)
+└─ Child Canvas: minimap (changes at a fixed rate)
 ```
 
-- 嵌套 Canvas 会切断变脏传播:子 Canvas 内变化不再触发父 Canvas 重建。
-- 不要走极端:每个 Canvas 是一次独立合批/绘制,拆太碎 DrawCall 反涨。经验:按变化频率分 2-4 层。
-- **隐藏 UI 用 `canvas.enabled = false` 或 CanvasGroup.alpha=0(+ blocksRaycasts=false),不要 SetActive(false)**:SetActive 重新激活时触发整棵重建 + Awake/OnEnable,是"开界面卡一下"的主因之一。彻底不用的界面才 SetActive/销毁。
+- A nested Canvas cuts off dirty propagation: changes inside a child Canvas no longer trigger a rebuild of the parent.
+- Don't take it to an extreme: each Canvas is an independent batch and draw, so splitting too finely raises DrawCalls instead. Rule of thumb: 2–4 tiers by rate of change.
+- **Hide UI with `canvas.enabled = false` or CanvasGroup.alpha = 0 (+ blocksRaycasts = false), not SetActive(false)**: reactivating via SetActive triggers a full-tree rebuild plus Awake/OnEnable, and is one of the main causes of "the view hitches when it opens." Only use SetActive or destruction for views you're truly done with.
 
-## 二、重建触发源清单(逐条排查)
+## 2. Rebuild trigger inventory (check them one by one)
 
-| 触发源 | 说明 | 修法 |
+| Trigger | Explanation | Fix |
 |--------|------|------|
-| 每帧改 Text/Image | 变脏→整 Canvas 重建 | 脏检查:值没变不写(`if (v==_last) return;`) |
-| 用动画/代码每帧动 UI 元素位置 | Transform 变化触发布局 | 动的元素隔离到子 Canvas;纯位移动画尽量动整个 Canvas 的 RectTransform |
-| Layout Group(V/H/Grid)+ ContentSizeFitter | 任何子元素变化引发整组布局重算,嵌套时代价指数级 | 运行时界面禁用布局组件:摆好后 disable,或做界面时就写死锚点;动态列表自己算坐标 |
-| `LayoutRebuilder.ForceRebuildLayoutImmediate` 滥用 | 强制同步重建 | 只在真正需要的一帧调用一次 |
-| 每帧 `SetActive` 切换元素 | 重建+生命周期回调 | 改 `enabled`/alpha/scale=0 |
-| 运行时 `SetParent` 换父提层级/挪容器(比牌高亮、结算演出把头像挂到顶层再挂回) | 新旧**两棵**子树的 Canvas 都置脏级联重建,且常发生在特效最重的结算帧;逐人串行演出 = 每人两次全量 rebuild | 子 Canvas `overrideSorting + sortingOrder` 原地提层;或只移动一个代理高亮框,不动元素本体层级 |
-| 逐 Image 用透明色当"隐藏"语义(把 color 置 alpha=0/hideColor,大面积状态切换类元素尤甚) | 透明 Graphic 仍在注册表/Raycast 列表/重建参与(cullTransparentMesh 只省网格渲染不省这些);状态切换时照样置脏重建 | 隐藏语义改 `image.enabled = false`(组件级,无 OnEnable/OnDisable 生命周期链);仅需 tween 渐隐的元素才走 color/alpha;整组隐藏用 CanvasGroup |
-| Animator 挂在 UI 上 | Animator 即使值不变也每帧写属性→每帧变脏 | UI 动画换 Tween 库(DOTween 等,只在动的时候写值) |
+| Modifying Text/Image every frame | Goes dirty → whole Canvas rebuilds | Dirty check: don't write when the value is unchanged (`if (v == _last) return;`) |
+| Moving UI element positions every frame via animation or code | Transform changes trigger layout | Isolate moving elements into a child Canvas; for pure translation animation, move the whole Canvas's RectTransform where possible |
+| Layout Group (V/H/Grid) + ContentSizeFitter | Any child change recomputes the whole group's layout; nested, the cost is exponential | Disable layout components on runtime views: position them, then disable — or hard-code the anchors when authoring the view. Dynamic lists compute their own coordinates |
+| Abusing `LayoutRebuilder.ForceRebuildLayoutImmediate` | Forces a synchronous rebuild | Call it once on the single frame that genuinely needs it |
+| Toggling elements with `SetActive` every frame | Rebuild + lifecycle callbacks | Use `enabled` / alpha / scale = 0 instead |
+| Runtime `SetParent` to change depth or move containers (highlighting a card, or reparenting an avatar to the top layer and back during a results sequence) | The Canvases of **both** the old and new subtrees go dirty and rebuild in cascade — and this usually happens on the frame with the heaviest effects. A per-player serial sequence means two full rebuilds per player | Raise the depth in place with a child Canvas's `overrideSorting + sortingOrder`; or move only a proxy highlight frame, leaving the element's own depth alone |
+| Using a transparent color as "hidden" per Image (setting color alpha = 0 / a hide color — especially on large state-switching elements) | A transparent Graphic is still in the registry, the raycast list, and the rebuild (cullTransparentMesh saves only mesh rendering, not these); it still goes dirty and rebuilds on state change | Express hiding with `image.enabled = false` (component-level, with no OnEnable/OnDisable lifecycle chain); use color/alpha only for elements that genuinely tween a fade; hide whole groups with a CanvasGroup |
+| Animator attached to UI | The Animator writes properties every frame even when values don't change → dirty every frame | Replace UI animation with a tween library (DOTween and similar, which write only while animating) |
 
-## 三、Raycast 与事件
+## 3. Raycasting and events
 
-- **默认关闭 Raycast Target**:Image/Text/RawImage 创建时默认勾选,而 95% 的元素不需要接收点击。全项目审计一遍(可写编辑器脚本批量关),GraphicRaycaster 遍历成本与勾选数量成正比。
-- 装饰性整屏 UI 层加 `CanvasGroup.blocksRaycasts = false` 一刀切。
-- 多余的 GraphicRaycaster 组件删掉(每个射线检测都遍历自己 Canvas 下所有 Raycast Target)。
+- **Turn Raycast Target off by default**: Image/Text/RawImage have it checked on creation, yet 95% of elements never need to receive clicks. Audit the whole project (an editor script can batch-disable them) — GraphicRaycaster's traversal cost is proportional to the number checked.
+- Set `CanvasGroup.blocksRaycasts = false` wholesale on decorative full-screen UI layers.
+- Delete redundant GraphicRaycaster components (each raycast traverses every Raycast Target under its own Canvas).
 
-## 四、滚动列表(背包/排行榜/聊天)
+## 4. Scrolling lists (inventory / leaderboard / chat)
 
-长列表**必须虚拟化(循环复用)**:只实例化可视区 + 缓冲的格子(~视口数+2 行),滚动时回收出屏格子改数据复用。直接铺几百个 cell = 打开卡死 + 内存爆炸 + 滚动重建风暴。
-- 自研:监听 `ScrollRect.onValueChanged`,按 content 偏移算首个可见索引,搬运格子改锚点坐标。
-- 现成:LoopScrollRect / EnhancedScroller / UGUI 之外的方案均可,关键是"复用"语义。
-- 配合:格子内组件引用在获取时缓存(cell 上挂 View 脚本持有引用,禁止 `transform.Find` 每次找)。
+Long lists **must be virtualized (recycled)**: instantiate only the visible area plus a buffer (about the viewport count + 2 rows), and recycle off-screen cells by rebinding their data as you scroll. Laying out several hundred cells directly means a frozen open, a memory explosion, and a rebuild storm while scrolling.
 
-## 五、TextMeshPro
+- Hand-rolled: listen to `ScrollRect.onValueChanged`, compute the first visible index from the content offset, and move cells by changing their anchored positions.
+- Off the shelf: LoopScrollRect, EnhancedScroller, or non-UGUI solutions all work — what matters is the *recycling* semantics.
+- Pair it with: caching component references inside a cell at acquisition time (attach a View script to the cell that holds the references; never `transform.Find` each time).
 
-- **零分配改文本**:`tmp.SetText("HP {0}/{1}", hp, maxHp)`(TMP 内置格式化,不产生 string);纯数字变化绝不 `"" + n`。
-- 高频跳数字(伤害/金币滚动)可维护 `char[]` 用 `SetCharArray`,或加脏检查限频(每 0.1s 刷一次视觉上无差别)。
-- 字体图集:动态字体(Dynamic)在生僻字多时反复重排图集造成卡顿——中文项目**常用字预烘焙静态图集 + fallback 动态字体**兜底;图集尺寸按需(4096 起步的中文图集内存可观,监控 Memory Profiler)。
-- `enableWordWrapping`/`Auto Size` 有额外布局成本,列表格子里能关就关(Auto Size 二分搜索字号,尤其贵)。
-- Outline/Underlay 等材质效果增加顶点/像素成本,大量小文本共享同一材质预设,避免逐文本改材质属性(会实例化材质,破合批)。
+## 5. TextMeshPro
 
-## 六、UI 渲染成本(GPU 侧)
+- **Allocation-free text updates**: `tmp.SetText("HP {0}/{1}", hp, maxHp)` (TMP's built-in formatting produces no string); never use `"" + n` for numbers-only changes.
+- For rapidly changing numbers (damage, gold counters), maintain a `char[]` and use `SetCharArray`, or add a dirty check with rate limiting (refreshing every 0.1 s is visually indistinguishable).
+- Font atlases: a Dynamic font repeatedly repacks its atlas when there are many rare glyphs, causing stutter. For Chinese projects, **pre-bake a static atlas of common characters plus a dynamic fallback font**. Size the atlas to need (a 4096-and-up Chinese atlas costs meaningful memory — monitor it in the Memory Profiler).
+- `enableWordWrapping` and Auto Size add layout cost; turn them off in list cells wherever you can (Auto Size binary-searches the font size and is especially expensive).
+- Outline, Underlay, and similar material effects add vertex and pixel cost. Have many small texts share one material preset, and avoid changing material properties per text (which instantiates a material and breaks batching).
 
-- **Overdraw 是 UI 的 GPU 大头**:全屏半透明底图层层叠(伪模糊/暗角/遮罩)在移动端非常贵。用 Overdraw 视图检查;能用不透明就不透明;看不见的底层界面直接 `canvas.enabled=false` 而不是被盖着继续画。
-- 空 Image 当点击区:用重写 `Rectangle`/空 Graphic(只参与 Raycast 不出顶点)方案,别铺透明 Image。
-- `Mask` 组件基于模板缓冲,每个 Mask 两次 DrawCall 且打断合批;列表裁剪用 **RectMask2D**(纯 shader 裁剪,便宜)。
-- UI 图集:同一界面的小图入同一 SpriteAtlas,减少纹理切换;九宫格(9-slice)代替大图拉伸。
-- 相机空间 Canvas 比 Overlay 有额外矩阵成本;不需要 3D 混排就用 Screen Space - Overlay。
+## 6. UI rendering cost (GPU side)
 
-## 七、验收清单(UI 专项 Review 时逐条过)
+- **Overdraw is the UI's main GPU cost**: layers of full-screen semi-transparent backdrops (fake blur, vignettes, masks) are very expensive on mobile. Check with the Overdraw view; use opaque where you can; and set `canvas.enabled = false` on views that are hidden behind others instead of continuing to draw them.
+- For click regions, use an overridden `Rectangle` / empty Graphic (participates in raycasting, emits no vertices) rather than laying down a transparent Image.
+- The `Mask` component is based on the stencil buffer: each Mask costs two DrawCalls and breaks batching. Use **RectMask2D** for list clipping (pure shader clipping, cheap).
+- UI atlases: put the small sprites of one view into the same SpriteAtlas to reduce texture switches; use 9-slice instead of stretching a large image.
+- A camera-space Canvas costs extra matrix work compared to Overlay; if you don't need to interleave 3D, use Screen Space - Overlay.
 
-1. Profiler 中 `Canvas.SendWillRenderCanvases` < 1ms(移动端)
-2. 动态元素与静态框架不同 Canvas
-3. 全项目 Raycast Target 勾选数 = 实际可交互元素数
-4. 运行时无 enable 状态的 Layout Group / ContentSizeFitter
-5. 长列表全部虚拟化
-6. 文本更新全部走 SetText/脏检查,Profiler UI 部分 GC Alloc = 0
-7. 隐藏界面 = canvas.enabled false,而非被盖住继续渲染
-8. Mask → RectMask2D(除非确需不规则遮罩)
+## 7. Acceptance checklist (walk through it during a UI-specific review)
+
+1. `Canvas.SendWillRenderCanvases` < 1 ms in the Profiler (mobile)
+2. Dynamic elements and the static frame live on different Canvases
+3. Project-wide, the number of checked Raycast Targets equals the number of genuinely interactive elements
+4. No enabled Layout Group / ContentSizeFitter at runtime
+5. All long lists are virtualized
+6. All text updates go through SetText / a dirty check; GC Alloc in the Profiler's UI section is 0
+7. Hidden views are `canvas.enabled = false`, not covered up and still rendering
+8. Mask → RectMask2D (unless an irregular mask is genuinely required)
