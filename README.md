@@ -1,7 +1,8 @@
 # unity-perf
 
-A Claude Code plugin for **Unity / C# game client development**: performance
-optimization, zero-GC engineering, and code standards & review.
+A plugin for **Unity / C# game client development**: performance optimization,
+zero-GC engineering, and code standards & review. Installs into both Claude Code
+and Codex.
 
 Written for teams shipping mobile titles, so the guidance is concrete about the
 things that actually break on device: thermal throttling, IL2CPP and hot-update
@@ -22,6 +23,8 @@ comes up.
 
 ## Install
 
+### Claude Code
+
 ```bash
 /plugin marketplace add tianzhiying/Unity-perf
 /plugin install unity-perf@gqy-plugins
@@ -37,29 +40,53 @@ don't need to invoke anything by hand. To call one explicitly:
 /unity-perf:code-standards
 ```
 
+### Codex
+
+```bash
+codex plugin marketplace add tianzhiying/Unity-perf --ref codex
+codex plugin add unity-perf@gqy-plugins
+```
+
+Then restart Codex, or start a new task, so the skills reload.
+
+> Codex support currently lives on the `codex` branch, hence `--ref codex`.
+> Once it merges into `main` the flag can be dropped.
+
 ### Try it without installing
 
 ```bash
 git clone https://github.com/tianzhiying/Unity-perf.git
-claude --plugin-dir ./Unity-perf
+claude --plugin-dir ./Unity-perf/plugins/unity-perf
 ```
 
 ## Requirements
 
-Claude Code only. No MCP servers, no hooks, no binaries, no network calls —
-this plugin is entirely Markdown, so it collects no data and runs no code.
-
-## Also works with Codex
-
-The repo ships a `.codex-plugin/plugin.json` manifest alongside the Claude Code
-one, so the same skill set can be loaded by Codex-compatible hosts.
+None beyond a host that loads skills. No MCP servers, no hooks, no binaries, no
+network calls — this plugin is entirely Markdown, so it collects no data and
+runs no code.
 
 ## Development
 
-`plugin.config.json` is the single source of truth for both manifests; they are
-generated from it. After editing it, regenerate and validate:
+The repo is a single-plugin marketplace for both hosts. Marketplace manifests
+live at the root, the plugin itself lives under `plugins/unity-perf/`:
+
+```
+.claude-plugin/marketplace.json      Claude Code marketplace
+.agents/plugins/marketplace.json     Codex marketplace
+plugins/unity-perf/
+├── plugin.config.json               single source of truth for both manifests
+├── .claude-plugin/plugin.json       generated
+├── .codex-plugin/plugin.json        generated
+└── skills/
+```
+
+Codex resolves plugins only from a subdirectory of the marketplace root, which
+is why the plugin is nested rather than sitting at the repo root. After editing
+`plugin.config.json`, regenerate the two manifests, bump the version in both,
+then validate:
 
 ```bash
+claude plugin validate ./plugins/unity-perf --strict
 claude plugin validate . --strict
 ```
 

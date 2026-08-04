@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "unity-perf",
-      "source": "./",
+      "source": "./plugins/unity-perf",
       "description": "Unity / C# performance optimization and code standards skill library. Three skills: performance optimization, zero-GC engineering plans, and code standards & review.",
       "category": "development",
       "tags": [
